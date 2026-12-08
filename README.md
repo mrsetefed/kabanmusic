@@ -55,8 +55,8 @@ Get-FileHash .\KabanMusic-0.18.12-win.zip -Algorithm SHA256
 3. Выполни команды из корня репозитория:
 
 ```powershell
-python tools/build_playback_fix.py --version 0.18.12 --ui-fix --youtube-single-pin
-python -m zipfile -t KabanMusic-0.18.12-win.zip
+python tools/build_playback_fix.py --version 0.18.15 --ui-fix --youtube-single-pin --listenbrainz --buffer-trace
+python -m zipfile -t KabanMusic-0.18.15-win.zip
 ```
 
 Скрипт заменяет нужные части `app.asar`, обновляет его контрольные суммы и записывает отдельный ZIP. Чтобы подготовить архив для стабильного канала, имя файла в релизе должно быть `KabanMusic-<версия>-win.zip`, тег — `v<версия>`, а номер внутри приложения должен совпадать с тегом. Автообновление читает последний стабильный GitHub Release. Сохраняй предыдущий релиз для ручного отката и проверяй, что новая версия открывается через [Latest](https://github.com/mrsetefed/kabanmusic/releases/latest).

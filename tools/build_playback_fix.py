@@ -1168,6 +1168,84 @@ def patch_youtube_single_pin(code):
     const same=previous""")
 
 
+def patch_buffer_trace_main(code):
+    code = replace_once(code, "var polling = false;", r'''var pageBufferTrace = null;
+function tracePageBuffer(s, revision) {
+  if (pageBufferTrace?.revision !== revision) pageBufferTrace = null;
+  if (s.id !== expectedId || !s.mediaTrace || s.ad) return;
+  const { time, ahead, ready, quality, paused, seeking, held } = s.mediaTrace;
+  const waiting = s.st !== 2 && (s.waiting || s.st === 3 || s.st === -1);
+  const now = Date.now();
+  const previous = pageBufferTrace;
+  if (!waiting && !previous) return;
+  if (waiting && previous && now - previous.reportedAt < 4000) return;
+  const phase = waiting ? (previous ? "ongoing" : "start") : "end";
+  const since = previous?.since ?? now;
+  logHiccups(expectedId, [`buffer yt-page ${phase} ${now - since}ms at t=${time.toFixed(2)}s buffer+${ahead.toFixed(2)}s ready=${ready} state=${s.st} q=${quality} paused=${paused} seeking=${seeking} held=${held}`]);
+  pageBufferTrace = waiting ? { revision, since, reportedAt: now } : null;
+}
+var polling = false;''')
+    code = replace_once(code,
+        "      return {id:vd?vd.video_id:null, st:playerState, waiting,",
+        r'''      let mediaTrace = null;
+      if (media) {
+        const time = media.currentTime;
+        let ahead = 0;
+        for (let i = 0; i < media.buffered.length; i++) {
+          if (media.buffered.start(i) <= time && time < media.buffered.end(i)) {
+            ahead = media.buffered.end(i) - time;
+            break;
+          }
+        }
+        const quality = p.getPlaybackQuality?.();
+        mediaTrace = { time, ahead, ready: media.readyState,
+          quality: typeof quality === 'string' && /^[a-z0-9]{1,16}$/.test(quality) ? quality : 'unknown',
+          paused: media.paused, seeking: media.seeking, held: !!window.__ptHold };
+      }
+      return {id:vd?vd.video_id:null, st:playerState, waiting, mediaTrace,''')
+    code = replace_once(code, "    if (!s) return;\n    const diagnostics",
+        "    if (!s) return;\n    tracePageBuffer(s, revision);\n    const diagnostics")
+    code = replace_once(code, '        if (stall.heals === 1) void heal(expectedId, s.t);\n        else if (stall.heals === 2) stalledReport = true;',
+        r'''        if (stall.heals === 1) {
+          logHiccups(expectedId, [`buffer yt-page reload at t=${s.t.toFixed(2)}s`]);
+          void heal(expectedId, s.t);
+        } else if (stall.heals === 2) {
+          logHiccups(expectedId, [`buffer yt-page request-direct at t=${s.t.toFixed(2)}s`]);
+          stalledReport = true;
+        }''')
+    return replace_once(code, '  handle("ytLoad", (id) => load(str(id, 20)));',
+        r'''  handle("ytLoad", (id) => load(str(id, 20)));
+  handle("bufferTrace", (source, phase, time, ahead, ready) => {
+    if (!["yt-direct", "vk", "local", "other"].includes(source) ||
+        !["waiting", "playing", "error"].includes(phase) ||
+        ![time, ahead, ready].every(Number.isFinite)) return;
+    logHiccups(null, [`buffer ${source} ${phase} at t=${time.toFixed(2)}s buffer+${ahead.toFixed(2)}s ready=${ready}`]);
+  });''')
+
+
+def patch_buffer_trace_renderer(code):
+    code = replace_once(code, '      this.audio.addEventListener("ended",',
+        '''      for (const phase of ["waiting", "playing", "error"]) {
+        this.audio.addEventListener(phase, () => {
+          if (this.engine !== "audio" || !this.current || !this.audio.currentSrc ||
+              (phase === "waiting" && this.audio.paused)) return;
+          const audio = this.audio;
+          const time = audio.currentTime;
+          let ahead = 0;
+          for (let i = 0; i < audio.buffered.length; i++) {
+            if (audio.buffered.start(i) <= time && time < audio.buffered.end(i)) {
+              ahead = audio.buffered.end(i) - time;
+              break;
+            }
+          }
+          const source = { yt: "yt-direct", vk: "vk", local: "local" }[this.current.source] ?? "other";
+          void api.bufferTrace(source, phase, time, ahead, audio.readyState).catch(() => {});
+        });
+      }
+      this.audio.addEventListener("ended",''')
+    return code
+
+
 def patch_playback_stutter_renderer(code):
     line, = (line for line in code.splitlines(keepends=True) if 'this.audio.addEventListener("waiting",' in line)
     code = replace_once(code, line, line.replace('this.engine === "audio" &&', 'this.engine === "audio" && !this.audio.paused &&'))
@@ -1661,7 +1739,95 @@ def patch_lazy_hls(code):
       this.hls?.destroy();''')
 
 
-def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False):
+def add_translations(code, entries):
+    translations = "".join(
+        f"\n    {json.dumps(ru, ensure_ascii=False)}: {json.dumps(en)},"
+        for ru, en in entries.items()
+    )
+    return replace_once(code, "var EN = {", "var EN = {" + translations)
+
+
+def patch_discovery_main(code):
+    start = code.index("async function scrobble(t2, startedAt) {")
+    end = code.index("async function similar(t2) {", start)
+    modules = ("scrobble_repeat_limit.js", "listenbrainz_recommendations.js")
+    fragments = [(Path(__file__).parent / name).read_text(encoding="utf-8") for name in modules]
+    code = code[:start] + "\n".join(fragments) + "\n" + code[end:]
+    return add_translations(code, {"Похоже на {0} · ListenBrainz": "Similar to {0} · ListenBrainz"})
+
+
+def patch_discovery_renderer(code):
+    start = code.index("  var recsCache = null;")
+    end = code.index("  var resolvedCache", start)
+    code = code[:start] + r'''  async function viewForYou(force = false) {
+    const title = t("\u0414\u043B\u044F \u0442\u0435\u0431\u044F");
+    const body = h("div", {}, loading());
+    const refresh = h("button", { class: "btn", disabled: true, onclick: () => viewForYou(true) }, icon("refresh"), t("\u041E\u0431\u043D\u043E\u0432\u0438\u0442\u044C"));
+    const playAll = h("button", { class: "btn primary", disabled: true }, icon("play"), t("\u0421\u043B\u0443\u0448\u0430\u0442\u044C"));
+    main().replaceChildren(
+      h("div", { class: "head-row" },
+        h("div", {}, h("h1", {}, title), h("div", { class: "sub" }, t("ListenBrainz · по истории и лайкам KabanMusic"))),
+        h("div", { class: "actions" }, playAll, refresh)
+      ),
+      body
+    );
+    const active = () => currentView === "foryou" && body.isConnected;
+    try {
+      const { state, items } = await api.recommendations(force);
+      if (!active()) return;
+      if (!items.length) {
+        const message = state === "no-history"
+          ? t("Послушай несколько треков или поставь лайки, чтобы собрать первую подборку.")
+          : t("ListenBrainz пока не нашёл новых треков по этим исполнителям.");
+        body.replaceChildren(h("div", { class: "empty" }, message));
+        return;
+      }
+      const tracks = items.map(({ title, artist, durationSec }) => ({ source: "meta", id: "", title, artist, durationSec }));
+      body.replaceChildren(trackList(tracks, title, (_track, i) => ({ reason: items[i].reason })));
+      playAll.disabled = false;
+      playAll.onclick = () => player.playList(tracks, 0, title);
+      void enrichCovers(tracks, body, active);
+    } catch {
+      if (active()) body.replaceChildren(h("div", { class: "empty" }, t("Не удалось загрузить подборку ListenBrainz. Попробуй обновить.")));
+    } finally {
+      refresh.disabled = false;
+    }
+  }
+''' + code[end:]
+    code = re.sub(r"^ +recsCache = null;\n", "", code, flags=re.MULTILINE)
+    code = replace_once(code, "async playIndex(i, skipped = 0) {", "async playIndex(i, skipped = 0, alreadyScrobbled = false) {")
+    code = replace_once(code, "    scrobbled = false;", "    scrobbled = false;\n    repeatScrobbleSent = false;")
+    code = replace_once(code, "      this.scrobbled = false;",
+                        "      this.scrobbled = alreadyScrobbled;\n      this.repeatScrobbleSent = alreadyScrobbled;")
+    code = replace_once(code, '      if (this.repeat === "one" && this.index >= 0) {\n        void this.playIndex(this.index);',
+                        '      if (this.repeat === "one" && this.index >= 0) {\n        void this.playIndex(this.index, 0, this.repeatScrobbleSent);')
+    code = replace_once(code,
+                        '        void api.scrobble(this.current, this.startedAt).catch((e) => console.warn("scrobble failed", e));',
+                        '''        const seq = this.loadSeq;
+        void api.scrobble(this.current, this.startedAt).then((sent) => {
+          if (sent && seq === this.loadSeq) this.repeatScrobbleSent = true;
+        }).catch((e) => console.warn("scrobble failed", e));''')
+    code = replace_once(code, "        void api.nowPlaying(t2);", "        if (!alreadyScrobbled) void api.nowPlaying(t2);")
+    messages = {
+        r"Last.fm \u2014 \u0438\u0441\u0442\u043E\u0440\u0438\u044F \u0438 \u0440\u0435\u043A\u043E\u043C\u0435\u043D\u0434\u0430\u0446\u0438\u0438": "Last.fm · скробблинг",
+        r"\u041D\u0443\u0436\u0435\u043D \u043B\u0438\u0447\u043D\u044B\u0439 API-\u043A\u043B\u044E\u0447 (\u0431\u0435\u0441\u043F\u043B\u0430\u0442\u043D\u043E, 1 \u043C\u0438\u043D\u0443\u0442\u0430): ": "Для создания нового ключа нужен Last.fm Pro. Страница ключей ",
+        r"\u041D\u0435 \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u043E \u2014 \u043D\u0443\u0436\u043D\u043E \u0434\u043B\u044F \u0440\u0435\u043A\u043E\u043C\u0435\u043D\u0434\u0430\u0446\u0438\u0439": "Скробблинг не подключён",
+    }
+    for old, new in messages.items():
+        code = replace_once(code, 't("' + old + '")', f't("{new}")')
+    return add_translations(code, {
+        "ListenBrainz · по истории и лайкам KabanMusic": "ListenBrainz · based on your KabanMusic history and likes",
+        "Послушай несколько треков или поставь лайки, чтобы собрать первую подборку.": "Play or like a few tracks to get your first mix.",
+        "ListenBrainz пока не нашёл новых треков по этим исполнителям.": "ListenBrainz couldn't find new tracks based on these artists yet.",
+        "Не удалось загрузить подборку ListenBrainz. Попробуй обновить.": "Couldn't load the ListenBrainz mix. Try refreshing.",
+        "Last.fm · скробблинг": "Last.fm · scrobbling",
+        "Для создания нового ключа нужен Last.fm Pro. Страница ключей ": "Creating a new key requires Last.fm Pro. Get a key at ",
+        "Скробблинг не подключён": "Scrobbling is disconnected",
+    })
+
+
+def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False, listenbrainz=False,
+               buffer_trace=False):
     base = 8 + struct.unpack_from("<I", asar, 4)[0]
     length = struct.unpack_from("<I", asar, 12)[0]
     header = json.loads(asar[16:16 + length])
@@ -1693,10 +1859,24 @@ def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False):
     if youtube_single_pin:
         patch_existing_main = patches["dist/main.js"]
         patches["dist/main.js"] = lambda code: patch_youtube_single_pin(patch_existing_main(code))
+    if listenbrainz:
+        discovery_main_base = patches["dist/main.js"]
+        discovery_renderer_base = patches["dist/renderer/app.js"]
+        patches["dist/main.js"] = lambda code: patch_discovery_main(discovery_main_base(code))
+        patches["dist/renderer/app.js"] = lambda code: patch_discovery_renderer(discovery_renderer_base(code))
     if version:
         patches["package.json"] = lambda code: replace_once(
             code, '"version": "0.18.3"', f'"version": "{version}"'
         )
+    if buffer_trace:
+        trace_main_base = patches["dist/main.js"]
+        trace_renderer_base = patches["dist/renderer/app.js"]
+        trace_preload_base = patches["dist/preload.js"]
+        patches["dist/main.js"] = lambda code: patch_buffer_trace_main(trace_main_base(code))
+        patches["dist/renderer/app.js"] = lambda code: patch_buffer_trace_renderer(trace_renderer_base(code))
+        patches["dist/preload.js"] = lambda code: replace_once(
+            trace_preload_base(code), '  ytLoad: inv("ytLoad"),',
+            '  ytLoad: inv("ytLoad"),\n  bufferTrace: inv("bufferTrace"),')
     for path, item in sorted(entries(header["files"]), key=lambda entry: int(entry[1]["offset"])):
         start = base + int(item["offset"])
         data = asar[start:start + item["size"]]
@@ -1732,6 +1912,10 @@ def main():
     parser.add_argument("--ui-fix", action="store_true", help="Include all interface and playback updates")
     parser.add_argument("--youtube-single-pin", action="store_true",
                         help="Set tiny once before loading a YouTube track and log quality changes")
+    parser.add_argument("--listenbrainz", action="store_true",
+                        help="Use ListenBrainz for discovery and limit repeated Last.fm scrobbles")
+    parser.add_argument("--buffer-trace", action="store_true",
+                        help="Log buffering and recovery for the page and audio engines")
     args = parser.parse_args()
     version = args.version
     if version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
@@ -1741,12 +1925,16 @@ def main():
         parser.error("--ui-fix requires --version")
     if args.youtube_single_pin and not args.ui_fix:
         parser.error("--youtube-single-pin requires --ui-fix")
+    if args.listenbrainz and not args.ui_fix:
+        parser.error("--listenbrainz requires --ui-fix")
+    if args.buffer_trace and not args.ui_fix:
+        parser.error("--buffer-trace requires --ui-fix")
     temporary = output.with_suffix(".tmp")
     with zipfile.ZipFile(ORIGINAL) as source, zipfile.ZipFile(temporary, "x") as target:
         for item in source.infolist():
             if item.filename == "resources/app.asar":
                 target.writestr(item, patch_asar(source.read(item), version, args.ui_fix,
-                                                args.youtube_single_pin))
+                                                 args.youtube_single_pin, args.listenbrainz, args.buffer_trace))
             else:
                 with source.open(item) as src, target.open(item, "w") as dst:
                     shutil.copyfileobj(src, dst)
