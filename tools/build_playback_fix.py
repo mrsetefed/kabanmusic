@@ -1826,8 +1826,342 @@ def patch_discovery_renderer(code):
     })
 
 
+def fragment(name):
+    return (Path(__file__).parent / name).read_text(encoding="utf-8").rstrip() + "\n"
+
+
+def patch_recovery_main(code):
+    # Keep the injected guard on the active video, including when YouTube has
+    # left an inactive element in the page during a quality change.
+    start = code.index('var PARTITION = "persist:yt";')
+    end = code.index("var client = null;", start)
+    yt = code[start:end]
+    yt = replace_once(yt, "if (!engine || engine.webContents.isLoading() || isLoginWindow) return null;",
+                      "if (!engine || engine.isDestroyed() || engine.webContents.isLoading() || isLoginWindow) return null;")
+    yt = yt.replace("document.querySelector('video')",
+                    "(document.querySelector('#movie_player video.html5-main-video') || document.querySelector('video'))")
+    yt = replace_once(yt, "if(ad||window.__ptHold||playerState!==1||!media||media.paused||media.seeking||waiting){",
+        "if(ad||window.__ptHold||![1,3].includes(playerState)||!media||media.paused||media.seeking||media.currentTime<0.3){")
+    yt = replace_once(yt, "if(now-loadAt<3500||now-drift.since<750||",
+                      "if((now-loadAt<3500&&media.currentTime<3.5)||now-drift.since<750||")
+    yt = replace_once(yt, """    p.setPlaybackQualityRange('tiny','tiny');
+    p.setPlaybackQuality?.('tiny');""",
+        """    p.setPlaybackQualityRange('tiny','tiny');""")
+    yt = replace_once(yt, "var stall = { t: -1, since: 0, heals: 0 };\nvar stalledReport = false;",
+                      fragment("youtube_recovery.js") + "var stall = newPageWatch();")
+    yt = replace_once(yt, "  stall = { t: -1, since: 0, heals: 0 };\n  stalledReport = false;",
+                      "  stall = newPageWatch();")
+    yt = replace_once(yt, '  wantsPageAudio = cmd === "play";',
+                      '  stall = newPageWatch(stall.position);\n  wantsPageAudio = cmd === "play";')
+    yt = replace_once(yt, "async function seek(seconds) {", """async function seek(seconds) {
+  stall = newPageWatch();
+  return seekOnPage(seconds);
+}
+async function seekOnPage(seconds) {""")
+    a = yt.index("async function heal(videoId, at)")
+    b = yt.index("var pageBufferTrace", a)
+    heal = yt[a:b].replace("heal(videoId, at)", "heal(videoId, at, watch)")
+    # A navigation promise may resolve while the WebContents is still loading.
+    # exec() silently skips the script then. Pin and seek in the same successful call.
+    heal = heal[:heal.index("  await exec(VOLUME_JS());")] + heal[heal.index("  for (let i2 = 0;"):]
+    heal = replace_once(heal, "        p.seekTo(${at},true);p.playVideo();return true",
+        """        if(!p.seekTo||!p.playVideo)return false;
+        ${VOLUME_JS()};
+        ${HOLD_JS(videoId, true)};
+        p.seekTo(${at},true);p.playVideo();return true""")
+    heal = replace_once(heal, "    if (ok) break;", """    if (ok) {
+      if (at > 3) watch.resetSince = Date.now();
+      break;
+    }""")
+    heal = heal.replace("revision !== playbackRevision || !wantsPageAudio",
+                        "revision !== playbackRevision || watch !== stall || !wantsPageAudio")
+    yt = yt[:a] + heal + yt[b:]
+    yt = replace_once(yt, """    await exec(VOLUME_JS());
+    if (revision !== playbackRevision) return;
+    await exec(HOLD_JS(videoId, true));""",
+        """    for (let attempt = 0; attempt < 20; attempt++) {
+      if (revision !== playbackRevision || !wantsPageAudio) return;
+      const pinned = await exec(`(()=>{
+        const p=${PLAYER};
+        if(!p?.setPlaybackQualityRange)return false;
+        ${VOLUME_JS()};
+        ${HOLD_JS(videoId, true)};
+        return true;
+      })()`);
+      if (pinned) break;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }""")
+    yt = replace_once(yt, "  if (polling || !expectedId) return;", "  if (polling || !expectedId || stall.healing) return;")
+    yt = replace_once(yt, "  const ready = engineReady;", "  const ready = engineReady;\n  const watch = stall;")
+    yt = replace_once(yt, "    if (revision !== playbackRevision || ready !== engineReady || !wantsPageAudio) return;",
+                      "    if (revision !== playbackRevision || watch !== stall || ready !== engineReady || !wantsPageAudio) return;")
+    yt = replace_once(yt, "waiting, mediaTrace, t:p.getCurrentTime()",
+                      "waiting, mediaTrace, loginRequired:ps?.status==='LOGIN_REQUIRED'&&(!pr.videoDetails?.videoId||pr.videoDetails.videoId===vd?.video_id), t:p.getCurrentTime()")
+    yt = replace_once(yt, """    mutePage(!s || s.id !== expectedId || s.ad === true);
+    if (!s) return;
+    tracePageBuffer(s, revision);""", """    if (!s) {
+      mutePage(true);
+      return;
+    }
+    watchPageProgress(s, Date.now());
+    mutePage(s.id !== expectedId || s.ad === true || !!s.restoring || watch.healing);
+    if (s.needsLogin || s.cannotResume) {
+      await command("pause");
+      if (revision === playbackRevision && !wantsPageAudio) {
+        onStateCb({ videoId: expectedId, state: 2, needsLogin: !!s.needsLogin,
+          cannotResume: !!s.cannotResume, time: s.t || 0, duration: s.d || 0 });
+      }
+      return;
+    }
+    tracePageBuffer(s, revision);""")
+    a = yt.index("    if ((state === 3 || state === -1) && !s.ad")
+    b = yt.index("    onStateCb({", a)
+    yt = yt[:a] + yt[b:]
+    yt = replace_once(yt, "      ...stalledReport ? { stalled: true } : {}", "      prepareDirect: !!s.prepareDirect")
+    yt = replace_once(yt, "    stalledReport = false;\n", "")
+    code = code[:start] + yt + code[end:]
+    code = replace_once(code, '  handle("directUrl", async (t2) => streamUrl(track2(t2), { cookies: await cookiesNetscape(), proxy: proxyForTools() }));',
+        '''  const directRequests = new Map();
+  handle("directUrl", (value) => {
+    const track = track2(value);
+    if (!directRequests.has(track.id)) {
+      const request = cookiesNetscape()
+        .then(cookies => streamUrl(track, { cookies, proxy: proxyForTools() }))
+        .finally(() => directRequests.delete(track.id));
+      directRequests.set(track.id, request);
+    }
+    return directRequests.get(track.id);
+  });''')
+    a = code.index("async function streamUrl(t2, opts)")
+    b = code.index("// src/main/playlists.ts", a)
+    stream = replace_once(code[a:b], 'windowsHide: true });', 'windowsHide: true, timeout: 25000 });')
+    stream = replace_once(stream, 'p.on("exit",', 'p.on("close",')
+    return code[:a] + stream + code[b:]
+
+
+def patch_recovery_renderer(code):
+    code = replace_once(code, "  var Player = class {",
+                        fragment("direct_recovery.js") + """  var Player = class {
+    recovery = null;
+    userPaused = false;
+    cancelRecovery() {
+      this.recovery?.abort();
+      this.recovery = null;
+    }""")
+    code = replace_once(code, '        if (this.engine !== "audio" || !this.audio.src) return;',
+                        '        if (this.engine !== "audio" || this.recovery || this.directStart === this.loadSeq || !this.audio.src) return;')
+    code = replace_once(code, '      this.stopEngines();\n      this.current = t2;',
+                        '      this.stopEngines();\n      this.userPaused = false;\n      this.current = t2;')
+    code = replace_once(code, "    stopEngines() {\n", "    stopEngines() {\n      this.cancelRecovery();\n")
+    code = replace_once(code, '    pause() {\n      void api.ytCommand("pause");',
+                        '    pause() {\n      this.userPaused = true;\n      this.cancelRecovery();\n      void api.ytCommand("pause");')
+    code = replace_once(code, "    play() {\n      if (!this.current) return;",
+                        "    play() {\n      if (!this.current) return;\n      this.userPaused = false;")
+    code = replace_once(code, "    seek(sec) {\n      if (!this.current) return;",
+                        "    seek(sec) {\n      if (!this.current) return;\n      if (this.isYt) this.cancelRecovery();")
+    code = replace_once(code, "      if (at > 0) this.audio.currentTime = at;\n      await this.audio.play();",
+                        "      if (at > 0) this.audio.currentTime = at;\n      if (!this.userPaused) await this.audio.play();")
+    code = replace_once(code, """            await this.playDirect(t2);
+          } catch (e) {
+            if (seq !== this.loadSeq) return;""",
+        """            this.directStart = seq;
+            await this.playDirect(t2);
+          } catch (e) {
+            if (seq !== this.loadSeq) return;
+            if (this.userPaused) {
+              this.restored = this.time;
+              return;
+            }
+            this.directIds.delete(t2.id);""")
+    code = replace_once(code, """            this.applyVolume();
+          }
+        } else if (t2.source === "yt")""",
+        """            this.applyVolume();
+          } finally {
+            if (this.directStart === seq) this.directStart = null;
+          }
+        } else if (t2.source === "yt")""")
+    a = code.index("    /** The page player stalled twice")
+    code = code[:a] + code[code.index("    setPlayMode(m) {", a):]
+    code = replace_once(code, '''      if (s.error) return void this.replaceUnplayable(s.error);
+      if (s.stalled) return void this.switchToDirect();''',
+        '''      if (this.userPaused) return;
+      if (!s.waiting || s.error || s.ad || s.state === 2 || s.state === 0) this.cancelRecovery();
+      if (s.needsLogin || s.cannotResume) {
+        this.playing = this.buffering = false;
+        this.restored = s.time || this.time;
+        this.render();
+        toast(s.needsLogin ? t("YouTube Music просит войти в аккаунт. Открой Настройки → Подключения.")
+          : t("Не удалось восстановить позицию. Нажми «Воспроизвести», чтобы повторить."), true);
+        return;
+      }
+      if (s.error) return void this.replaceUnplayable(s.error);''')
+    code = replace_once(code, "      this.tick(s.time, s.duration, s.state === 1);",
+        """      this.tick(s.time, s.duration, s.state === 1 && !s.waiting);
+      if (s.prepareDirect && this.buffering) void recoverDirect(this, s.time);""")
+    return code
+
+
+def patch_stable_main(code):
+    code = patch_recovery_main(code)
+    code = replace_once(code, "var DISCOVERY_DAY = ", fragment("listenbrainz_account.js") + "var DISCOVERY_DAY = ")
+    code = replace_once(code, "    lastfm: status(),", "    lastfm: status(),\n    listenBrainz: listenBrainzStatus(),")
+    code = replace_once(code, "function registerIpc() {", "function registerIpc() {\n  registerListenBrainz();")
+    code = replace_once(code, '  handle("updateCheck", () => check());\n  handle("updateInstall", () => install2((pct, stage) => send3("updateProgress", { pct, stage })));',
+                        '  handle("updateCheck", checkForRelease);\n  handle("updateInstall", installRelease);')
+    code = replace_once(code, '    mark("interactive");', '    mark("interactive");\n    startUpdateChecks();')
+    start = code.index("async function latestFromSite(r)")
+    end = code.index("var psQuote2 =", start)
+    checks = code[start:end].replace('{ method: "HEAD" }',
+                      '{ method: "HEAD", cache: "no-store", signal: AbortSignal.timeout(12000) }')
+    checks = replace_once(checks, '    headers: { Accept: "application/vnd.github+json"',
+                          '    cache: "no-store", signal: AbortSignal.timeout(12000),\n    headers: { Accept: "application/vnd.github+json"')
+    checks = replace_once(checks, '    asset = found;', '    asset = newer(found.version, current) ? found : null;')
+    code = code[:start] + fragment("update_scheduler.js") + checks + code[end:]
+    return add_translations(code, {
+        "Из твоего профиля ListenBrainz": "From your ListenBrainz profile",
+        "Обнови токен ListenBrainz в настройках подключений.": "Update your ListenBrainz token in Connections.",
+    })
+
+
+def patch_stable_preload(code):
+    return replace_once(code, '  updateCheck: inv("updateCheck"),', '''  updateCheck: inv("updateCheck"),
+  onUpdateChecked: (cb) => {
+    import_electron.ipcRenderer.on("updateChecked", (_event, info) => cb(info));
+  },
+  listenBrainzConnect: inv("listenBrainzConnect"),
+  listenBrainzDisconnect: inv("listenBrainzDisconnect"),
+  listenBrainzSubmit: inv("listenBrainzSubmit"),
+  listenBrainzListen: inv("listenBrainzListen"),''')
+
+
+def patch_update_renderer(code):
+    a = code.index("    updBtn.onclick = async () => {")
+    b = code.index("    updInstall.onclick = async () => {", a)
+    code = code[:a] + '''    updStatus.id = "updateStatus";
+    updInstall.id = "installRelease";
+    updBtn.onclick = async () => {
+      updBtn.disabled = true;
+      updInstall.hidden = true;
+      updStatus.replaceChildren(loading(t("Проверяю…")));
+      try {
+        showReleaseResult(await api.updateCheck(), false);
+      } catch (error) {
+        updStatus.textContent = errMsg(error);
+      } finally {
+        if (!updInstall.disabled) updBtn.disabled = false;
+      }
+    };
+''' + code[b:]
+    a = code.index("    api.onUpdateProgress((p) => {")
+    b = code.index("      updStatus,", a)
+    code = code[:a] + '''    const updates = h(
+      "div",
+      { class: "panel" },
+      h("p", {}, t("Проверяем обновления при запуске и каждые два часа, пока плеер открыт. Чтобы установить новую версию, нажми «Обновить».")),
+''' + code[b:]
+    a = code.index("    if (updateAvailable) updBtn.click();")
+    b = code.index("    const sections = [", a)
+    code = code[:a] + '''    const about = h(
+      "div", { class: "panel" },
+      h("p", {}, t("KabanMusic {0} · YouTube Music, VK Музыка и локальные файлы.", APP_VERSION)),
+      h("p", {}, t("Управлять подключениями и отправкой прослушиваний можно в разделе «Подключения»."))
+    );
+''' + code[b:]
+    code = replace_once(code, '    const wrap = $("mainWrap");\n    const onScroll = () => {',
+                        '    if (lastUpdateResult) showReleaseResult(lastUpdateResult, false);\n    const wrap = $("mainWrap");\n    const onScroll = () => {')
+    a = code.index("  var updateAvailable = false;")
+    b = code.index("  async function renderZapret(", a)
+    code = code[:a] + fragment("update_renderer.js") + code[b:]
+    a = code.index("    api.uiLoaded();\n    setTimeout(async () => {")
+    b = code.index("  }\n  void init();", a)
+    return code[:a] + "    initUpdateNotifications();\n    api.uiLoaded();\n" + code[b:]
+
+
+def patch_stable_renderer(code):
+    code = patch_update_renderer(patch_recovery_renderer(code))
+    labels = {
+        "Рекомендации по истории Last.fm": "Рекомендации ListenBrainz",
+        "Твои лайки в KabanMusic — отдельно от YouTube, для любых источников. Если подключён Last.fm, лайк ставит там ♥, и рекомендации учитывают его.":
+            "«Для тебя» учитывает лайки в KabanMusic из всех источников. Если подключён Last.fm, лайки отправляются и туда.",
+    }
+    for old, new in labels.items():
+        escaped = "".join(f"\\u{ord(c):04X}" if ord(c) > 127 else c for c in old)
+        code = replace_once(code, f't("{escaped}")', f't("{new}")')
+    code = replace_once(code, '  async function viewSettings() {',
+                        fragment("listenbrainz_settings.js") + '  async function viewSettings() {')
+    planned, = (line for line in code.splitlines(keepends=True) if '["ListenBrainz", "lb",' in line)
+    code = replace_once(code, planned, "")
+    code = replace_once(code, '      conn(\n        "Last.fm",',
+                        '      listenBrainzConnection(s.listenBrainz, conn, logo),\n      conn(\n        "Last.fm",')
+    code = replace_once(code, "    repeatScrobbleSent = false;", "    repeatScrobbleSent = false;\n    listenBrainzSent = false;")
+    code = replace_once(code, "      this.scrobbled = alreadyScrobbled;",
+                        "      this.listenBrainzSent = false;\n      this.scrobbled = alreadyScrobbled;")
+    code = replace_once(code, '      if (!this.scrobbled && this.current && this.duration > 30 && this.listened >= Math.min(240, this.duration / 2)) {',
+        '''      const counted = this.current && this.duration > 30 && this.listened >= Math.min(240, this.duration / 2);
+      if (counted && !this.listenBrainzSent) {
+        this.listenBrainzSent = true;
+        void api.listenBrainzListen(this.current, this.startedAt).catch(() => {});
+      }
+      if (counted && !this.scrobbled) {''')
+    a = code.index("  async function viewForYou(force = false) {")
+    b = code.index("  var resolvedCache", a)
+    view = code[a:b]
+    view = replace_once(view, '    main().replaceChildren(',
+        '''    const subtitle = h("div", { class: "sub" }, t("ListenBrainz · по истории и лайкам KabanMusic"));
+    const settings = h("button", { class: "btn", onclick: openListenBrainzSettings }, "ListenBrainz");
+    main().replaceChildren(''')
+    view = replace_once(view, 'h("h1", {}, title), h("div", { class: "sub" }, t("ListenBrainz · по истории и лайкам KabanMusic"))',
+                        'h("h1", {}, title), subtitle')
+    view = replace_once(view, 'h("div", { class: "actions" }, playAll, refresh)',
+                        'h("div", { class: "actions", style: "flex-wrap:wrap" }, playAll, refresh, settings)')
+    view = replace_once(view, '''      const { state, items } = await api.recommendations(force);
+      if (!active()) return;''',
+        '''      const result = await api.recommendations(force);
+      if (!active()) return;
+      const { state, items } = result;
+      if (result.personalCount && result.savedProfile) subtitle.textContent = t("Сохранённая подборка ListenBrainz");
+      else if (result.personalCount) subtitle.textContent = t("Персональная подборка ListenBrainz");
+      else if (result.profileUnavailable) subtitle.textContent = t("Профиль ListenBrainz временно недоступен. Используем историю KabanMusic.");
+      else if (result.hasRemoteHistory) subtitle.textContent = t("По истории ListenBrainz и KabanMusic");
+      else if (result.connected) subtitle.textContent = t("В новом профиле пока мало данных. Используем историю KabanMusic.");''')
+    code = code[:a] + view + code[b:]
+    return add_translations(code, {
+        "Обнови токен": "Refresh your token",
+        "Рекомендации ListenBrainz": "ListenBrainz recommendations",
+        "«Для тебя» учитывает лайки в KabanMusic из всех источников. Если подключён Last.fm, лайки отправляются и туда.":
+            "For You uses your KabanMusic likes from all sources. Likes also go to Last.fm if connected.",
+        "Персональные рекомендации и скробблинг": "Personal recommendations and scrobbling",
+        "Отправлять новые прослушивания в публичный профиль ListenBrainz": "Send new listens to my public ListenBrainz profile",
+        "«Для тебя» учитывает профиль ListenBrainz, историю и лайки KabanMusic.": "For You uses your ListenBrainz profile, KabanMusic history and likes.",
+        "Не удалось сохранить настройки.": "Could not save settings.",
+        "Последнее прослушивание отправлено.": "Last listen submitted.",
+        "Последнее прослушивание отправить не удалось.": "Could not submit the last listen.",
+        "Открыть настройки ListenBrainz": "Open ListenBrainz settings",
+        " и скопировать User Token. Вставь его в поле ниже.": " and copy your User Token. Paste it below.",
+        "Токен ListenBrainz": "ListenBrainz token",
+        "Вставь User Token из настроек ListenBrainz.": "Paste your User Token from ListenBrainz settings.",
+        "Токен не подошёл. Скопируй User Token ещё раз.": "Invalid token. Copy your User Token again.",
+        "Windows не смогла защитить токен. Подключение отменено.": "Windows could not protect the token. Connection cancelled.",
+        "ListenBrainz недоступен. Попробуй ещё раз позже.": "ListenBrainz is unavailable. Try again later.",
+        "Персональная подборка ListenBrainz": "Your personal ListenBrainz mix",
+        "Сохранённая подборка ListenBrainz": "Saved ListenBrainz mix",
+        "Профиль ListenBrainz временно недоступен. Используем историю KabanMusic.": "Your ListenBrainz profile is unavailable. Using KabanMusic history.",
+        "По истории ListenBrainz и KabanMusic": "Based on ListenBrainz and KabanMusic history",
+        "В новом профиле пока мало данных. Используем историю KabanMusic.": "Not enough profile data yet. Using KabanMusic history.",
+        "Продолжаю через прямой аудиопоток.": "Continuing via the direct audio stream.",
+        "Не удалось восстановить позицию. Нажми «Воспроизвести», чтобы повторить.": "Could not restore your position. Press Play to try again.",
+        "YouTube Music просит войти в аккаунт. Открой Настройки → Подключения.": "YouTube Music requires sign-in. Open Settings → Connections.",
+        "Проверяем обновления при запуске и каждые два часа, пока плеер открыт. Чтобы установить новую версию, нажми «Обновить».": "KabanMusic checks for updates at startup and every two hours while running. Click Update to install a new version.",
+        "KabanMusic {0} · YouTube Music, VK Музыка и локальные файлы.": "KabanMusic {0} · YouTube Music, VK Music and local files.",
+        "Управлять подключениями и отправкой прослушиваний можно в разделе «Подключения».": "Manage accounts and listen sharing in Connections.",
+    })
+
+
 def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False, listenbrainz=False,
-               buffer_trace=False):
+               buffer_trace=False, stable=False):
+    if stable:
+        ui_fix = youtube_single_pin = listenbrainz = buffer_trace = True
     base = 8 + struct.unpack_from("<I", asar, 4)[0]
     length = struct.unpack_from("<I", asar, 12)[0]
     header = json.loads(asar[16:16 + length])
@@ -1877,6 +2211,11 @@ def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False, liste
         patches["dist/preload.js"] = lambda code: replace_once(
             trace_preload_base(code), '  ytLoad: inv("ytLoad"),',
             '  ytLoad: inv("ytLoad"),\n  bufferTrace: inv("bufferTrace"),')
+    if stable:
+        stable_base = patches.copy()
+        patches["dist/main.js"] = lambda code: patch_stable_main(stable_base["dist/main.js"](code))
+        patches["dist/renderer/app.js"] = lambda code: patch_stable_renderer(stable_base["dist/renderer/app.js"](code))
+        patches["dist/preload.js"] = lambda code: patch_stable_preload(stable_base["dist/preload.js"](code))
     for path, item in sorted(entries(header["files"]), key=lambda entry: int(entry[1]["offset"])):
         start = base + int(item["offset"])
         data = asar[start:start + item["size"]]
@@ -1916,7 +2255,11 @@ def main():
                         help="Use ListenBrainz for discovery and limit repeated Last.fm scrobbles")
     parser.add_argument("--buffer-trace", action="store_true",
                         help="Log buffering and recovery for the page and audio engines")
+    parser.add_argument("--stable", action="store_true",
+                        help="Include the complete stable player, ListenBrainz account, recovery and update checks")
     args = parser.parse_args()
+    if args.stable and not args.version:
+        parser.error("--stable requires --version")
     version = args.version
     if version and not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
         parser.error("--version must have the form major.minor.patch")
@@ -1934,7 +2277,7 @@ def main():
         for item in source.infolist():
             if item.filename == "resources/app.asar":
                 target.writestr(item, patch_asar(source.read(item), version, args.ui_fix,
-                                                 args.youtube_single_pin, args.listenbrainz, args.buffer_trace))
+                                                 args.youtube_single_pin, args.listenbrainz, args.buffer_trace, args.stable))
             else:
                 with source.open(item) as src, target.open(item, "w") as dst:
                     shutil.copyfileobj(src, dst)
