@@ -1739,6 +1739,52 @@ def patch_lazy_hls(code):
       this.hls?.destroy();''')
 
 
+PAIRING_DIR = ROOT / "pairing"
+
+
+def patch_pairing_main(code):
+    modules = ["profile_main.js", "pairing_main.js"]
+    fragment = "\n".join((PAIRING_DIR / "pc" / f).read_text(encoding="utf-8") for f in modules)
+    return replace_once(code, "function registerIpc() {", fragment + "\nfunction registerIpc() {\n  registerProfile();\n  registerPhone();")
+
+
+def patch_pairing_preload(code):
+    return replace_once(
+        code,
+        '  sessionSave: (s) => import_electron.ipcRenderer.send("sessionSave", s),',
+        '  sessionSave: (s) => import_electron.ipcRenderer.send("sessionSave", s),\n'
+        '  pairStatus: inv("pairStatus"),\n'
+        '  pairBegin: inv("pairBegin"),\n'
+        '  pairUnpair: inv("pairUnpair"),\n'
+        '  pairSyncNow: inv("pairSyncNow"),\n'
+        '  phoneDownload: inv("phoneDownload"),\n'
+        '  profileSave: inv("profileSave"),\n'
+        '  profileStatus: inv("profileStatus"),\n'
+        '  profileCheck: inv("profileCheck"),\n'
+        '  profileExit: inv("profileExit"),\n'
+        '  onProfileChanged: cb => { import_electron.ipcRenderer.on("profileChanged", (_e, info) => cb(info)); },\n'
+        '  onPhoneUpdates: cb => { import_electron.ipcRenderer.on("phoneUpdates", (_e, info) => cb(info)); },',
+    )
+
+
+def patch_pairing_renderer(code):
+    fragment = (PAIRING_DIR / "pc" / "pairing_renderer.js").read_text(encoding="utf-8")
+    code = replace_once(
+        code,
+        "      ...planned.map(",
+        "      phoneConn(s),\n      ...planned.map(",
+    )
+    return replace_once(code, "    function vkConn(st) {", fragment.rstrip("\n") + "\n    function vkConn(st) {")
+
+
+def patch_pairing_html(code):
+    return replace_once(
+        code,
+        '  <script src="app.js"></script>',
+        '  <script src="qrcode.js"></script>\n  <script src="app.js"></script>',
+    )
+
+
 def add_translations(code, entries):
     translations = "".join(
         f"\n    {json.dumps(ru, ensure_ascii=False)}: {json.dumps(en)},"
@@ -2158,8 +2204,116 @@ def patch_stable_renderer(code):
     })
 
 
-def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False, listenbrainz=False,
-               buffer_trace=False, stable=False):
+def patch_connected_main(code):
+    code = add_translations(code, json.loads((PAIRING_DIR / "pc" / "en.json").read_text(encoding="utf-8")))
+    # Only correct a buffering flag when the media clock is demonstrably advancing.
+    code = replace_once(code, '  let previous=null, freeze=null, qualitySample=null;',
+                        fragment("page_motion.js") + """  let previous=null, freeze=null, qualitySample=null;
+  window.__ptIsMoving=(media,id,at)=>clockIsMoving(previous,media,id,at,performance.now());""")
+    code = replace_once(code, '    previous={id,v,loadAt,now,time};',
+                        '    previous={id,v,loadAt,now,time,samples:sampleMotion(same?previous:null,now,time)};')
+    code = replace_once(code, '        mediaTrace = { time, ahead, ready: media.readyState,',
+        '''        mediaTrace = { time, ahead, ready: media.readyState,
+          moving:playerState===3 && window.__ptIsMoving?.(media,vd?.video_id,window.__ptLoadAt)===true,''')
+    code = replace_once(code, '    watchPageProgress(s, Date.now());',
+        '''    const trace = s.mediaTrace;
+    if (s.id === expectedId && s.st === 3 && !s.ad && !s.err && !s.waiting && trace?.moving &&
+        trace.ready >= 3 && trace.ahead >= 1 && !trace.paused && !trace.seeking && !trace.held) {
+      s.st = 1;
+      s.t = trace.time;
+    }
+    watchPageProgress(s, Date.now());''')
+    code = replace_once(code, 'return { lang, volume, playMode, version: import_electron15.app.getVersion() };',
+                        'return { lang, volume, playMode, version: import_electron15.app.getVersion(), profile: profileInfo() };')
+    code = replace_once(code, '    return fn(...args);\n  });\n}',
+        '''    if (profileDenied() && (["search","resolve","directUrl","ytLoad","vkStreamUrl","download","resolveYt","pairBegin","pairSyncNow"].includes(channel) ||
+        (channel === "ytCommand" && args[0] === "play"))) throw new Error(t("Доступ ограничен"));
+    return fn(...args);
+  });
+}''')
+    code = replace_once(code, '  const toMini = show ?? !mini.isVisible();',
+                        '  const toMini = !profileDenied() && (show ?? !mini.isVisible());')
+    start = code.index("async function search(query) {")
+    end = code.index("  const out = [];", start)
+    code = code[:start] + "function mergeMusicSearch(all2, songs, videos) {\n" + code[end:]
+    code = replace_once(code, "fetch: ((input, init2) => ytSession.fetch(input, init2)),", "fetch: musicFetch,")
+    code = replace_once(code, '  client = await IT.create({', '''  if (openingMusic?.identity === identity) return openingMusic.promise;
+  const pending = { identity };
+  openingMusic = pending;
+  pending.promise = searchDeadline(async () => {
+  const result = await IT.create({''')
+    code = replace_once(code, '''  clientCookie = identity;
+  return client;
+}''', '''  if (openingMusic === pending) { clientCookie = identity; client = result; }
+  return result;
+  }, 6500).finally(() => { if (openingMusic === pending) openingMusic = null; });
+  return pending.promise;
+}
+var openingMusic = null;''')
+    code = replace_once(code, '''  const res = await sess().fetch(`https://api.vk.com/method/${method}?v=${API_V}&client_id=${WEB_APP}`, {''',
+        '''  const lookupSignal = method === "audio.search" ? searchScope.getStore() : null;
+  lookupSignal?.throwIfAborted();
+  const res = await sess().fetch(`https://api.vk.com/method/${method}?v=${API_V}&client_id=${WEB_APP}`, {
+    ...(method === "audio.search" ? { signal: lookupSignal || AbortSignal.timeout(8000) } : {}),''')
+    code = replace_once(code, 'const res = await sess().fetch(`https://login.${host}/?act=web_token`, {',
+        'const res = await sess().fetch(`https://login.${host}/?act=web_token`, {\n      signal: AbortSignal.timeout(7000),')
+    start = code.index("async function searchAll(query)")
+    end = code.index("async function resolveAny(", start)
+    code = code[:start] + fragment("search_main.js") + code[end:]
+    code = replace_once(code, '''    if (!s.resolve || !await s.enabled()) continue;
+    const r = await s.resolve(wanted, exclude).catch(() => null);''',
+        '''    if (!s.resolve) continue;
+    const r = await searchDeadline(async signal => {
+      if (!await s.enabled() || signal.aborted) return null;
+      return s.resolve(wanted, exclude);
+    }, SEARCH_LIMIT).catch(() => null);''')
+    start = code.index("  const active = [];",code.index("async function candidates(wanted, query)"))
+    end = code.index("  const prio =", start)
+    code = code[:start] + '''  const lists2 = await Promise.all(sources.map(s => searchDeadline(async signal => {
+    if (!await s.enabled() || signal.aborted) return [];
+    return s.search(q);
+  }, SEARCH_LIMIT).catch(() => [])));
+''' + code[end:]
+    code = replace_once(code, '  handle("search", (q) => searchAll(str(q)));',
+        '''  handle("search", (q, id) => searchAll(str(q), Number(id)));
+  handle("cancelSearch", id => { if (currentSearch?.queryId === id) currentSearch.abort(); });''')
+    return code
+
+
+def patch_connected_renderer(code):
+    code = add_translations(code, json.loads((PAIRING_DIR / "pc" / "en.json").read_text(encoding="utf-8")))
+    profiles = (PAIRING_DIR / "pc" / "profile_renderer.js").read_text(encoding="utf-8")
+    code = replace_once(code, "  async function viewHome() {", profiles + "\n  async function viewHome() {")
+    code = replace_once(code, '      h("h1", {}, hello),', '      profileGreeting(hello),')
+    code = replace_once(code, '    APP_VERSION = prefs?.version ?? "";',
+                        '    APP_VERSION = prefs?.version ?? "";\n    myProfile = prefs?.profile || {};')
+    code = replace_once(code, '    initUpdateNotifications();', '    initProfile();\n    initUpdateNotifications();')
+    code = replace_once(code, '      phoneConn(s),\n', '')
+    code = replace_once(code, '      listenBrainzConnection(s.listenBrainz, conn, logo),',
+                        '      profileConnection(s, conn, logo),\n      phoneConn(s),\n      listenBrainzConnection(s.listenBrainz, conn, logo),')
+    for anchor in ('    async playIndex(i, skipped = 0, alreadyScrobbled = false) {', '    play() {'):
+        code = replace_once(code, anchor, anchor + '\n      if (myProfile.blocked) return;')
+    code = replace_once(code, '  function go(v, push = true) {',
+                        '  function go(v, push = true) {\n    if (v !== "search") cancelSearchView?.();')
+    a = code.index("  function viewSearch() {")
+    b = code.index("  var PICK_KEY", a)
+    code = code[:a] + fragment("search_renderer.js") + code[b:]
+    code = replace_once(code, '    initUpdateNotifications();', '    initSearchResults();\n    initUpdateNotifications();')
+    return add_translations(code, {"Повторить поиск": "Retry search",
+        "Не ответили вовремя или недоступны — {0}": "Timed out or unavailable — {0}",
+        "Ещё ищем — {0}": "Still searching — {0}"})
+
+
+def patch_connected_preload(code):
+    return replace_once(code, '  search: inv("search"),', '''  search: inv("search"),
+  cancelSearch: inv("cancelSearch"),
+  onSearchProgress: cb => { import_electron.ipcRenderer.on("searchProgress", (_event, data) => cb(data)); },''')
+
+
+def patch_asar(asar, version=None, ui_fix=False, pairing=False, youtube_single_pin=False, listenbrainz=False,
+               buffer_trace=False, stable=False, connected=False):
+    if connected or pairing or (stable and version and tuple(map(int, version.split("."))) >= (0, 18, 17)):
+        connected = pairing = stable = True
     if stable:
         ui_fix = youtube_single_pin = listenbrainz = buffer_trace = True
     base = 8 + struct.unpack_from("<I", asar, 4)[0]
@@ -2202,6 +2356,19 @@ def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False, liste
         patches["package.json"] = lambda code: replace_once(
             code, '"version": "0.18.3"', f'"version": "{version}"'
         )
+    qrcode_library = None
+    if pairing:
+        def chain(path, fn):
+            prev = patches.get(path)
+            patches[path] = (lambda c: fn(c)) if prev is None else (lambda c: fn(prev(c)))
+
+        chain("dist/main.js", patch_pairing_main)
+        chain("dist/preload.js", patch_pairing_preload)
+        chain("dist/renderer/app.js", patch_pairing_renderer)
+        chain("dist/renderer/index.html", patch_pairing_html)
+        qrcode_library = (PAIRING_DIR / "vendor" / "qrcode.js").read_text(encoding="utf-8")
+        notice = (PAIRING_DIR / "vendor" / "LICENSE.qrcode.txt").read_text(encoding="utf-8")
+        qrcode_library += "\n/*\n" + notice.strip() + "\n*/\n"
     if buffer_trace:
         trace_main_base = patches["dist/main.js"]
         trace_renderer_base = patches["dist/renderer/app.js"]
@@ -2216,6 +2383,10 @@ def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False, liste
         patches["dist/main.js"] = lambda code: patch_stable_main(stable_base["dist/main.js"](code))
         patches["dist/renderer/app.js"] = lambda code: patch_stable_renderer(stable_base["dist/renderer/app.js"](code))
         patches["dist/preload.js"] = lambda code: patch_stable_preload(stable_base["dist/preload.js"](code))
+    if connected:
+        chain("dist/main.js", patch_connected_main)
+        chain("dist/renderer/app.js", patch_connected_renderer)
+        chain("dist/preload.js", patch_connected_preload)
     for path, item in sorted(entries(header["files"]), key=lambda entry: int(entry[1]["offset"])):
         start = base + int(item["offset"])
         data = asar[start:start + item["size"]]
@@ -2239,6 +2410,14 @@ def patch_asar(asar, version=None, ui_fix=False, youtube_single_pin=False, liste
             "integrity": {"algorithm": "SHA256", "hash": digest, "blockSize": 4194304, "blocks": [digest]},
         }
         body.extend(data)
+    if qrcode_library is not None:
+        data = qrcode_library.encode()
+        digest = hashlib.sha256(data).hexdigest()
+        header["files"]["dist"]["files"]["renderer"]["files"]["qrcode.js"] = {
+            "size": len(data), "offset": str(len(body)),
+            "integrity": {"algorithm": "SHA256", "hash": digest, "blockSize": 4194304, "blocks": [digest]},
+        }
+        body.extend(data)
     encoded = json.dumps(header, separators=(",", ":"), ensure_ascii=False).encode()
     padded_length = (len(encoded) + 3) & ~3
     prefix = struct.pack("<4I", 4, 8 + padded_length, 4 + padded_length, len(encoded))
@@ -2249,6 +2428,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="Set the app version and use the updater's ZIP filename")
     parser.add_argument("--ui-fix", action="store_true", help="Include all interface and playback updates")
+    parser.add_argument("--pairing", action="store_true", help="Include the phone pairing feature (relay + QR)")
     parser.add_argument("--youtube-single-pin", action="store_true",
                         help="Set tiny once before loading a YouTube track and log quality changes")
     parser.add_argument("--listenbrainz", action="store_true",
@@ -2257,7 +2437,11 @@ def main():
                         help="Log buffering and recovery for the page and audio engines")
     parser.add_argument("--stable", action="store_true",
                         help="Include the complete stable player, ListenBrainz account, recovery and update checks")
+    parser.add_argument("--connected", action="store_true",
+                        help="Include the stable player, progressive search, phone pairing and profiles")
     args = parser.parse_args()
+    if args.connected and not args.version:
+        parser.error("--connected requires --version")
     if args.stable and not args.version:
         parser.error("--stable requires --version")
     version = args.version
@@ -2266,6 +2450,8 @@ def main():
     output = ROOT / f"KabanMusic-{version}-win.zip" if version else OUTPUT
     if args.ui_fix and not version:
         parser.error("--ui-fix requires --version")
+    if args.pairing and not version:
+        parser.error("--pairing requires --version")
     if args.youtube_single_pin and not args.ui_fix:
         parser.error("--youtube-single-pin requires --ui-fix")
     if args.listenbrainz and not args.ui_fix:
@@ -2276,8 +2462,8 @@ def main():
     with zipfile.ZipFile(ORIGINAL) as source, zipfile.ZipFile(temporary, "x") as target:
         for item in source.infolist():
             if item.filename == "resources/app.asar":
-                target.writestr(item, patch_asar(source.read(item), version, args.ui_fix,
-                                                 args.youtube_single_pin, args.listenbrainz, args.buffer_trace, args.stable))
+                target.writestr(item, patch_asar(source.read(item), version, args.ui_fix, args.pairing,
+                                                 args.youtube_single_pin, args.listenbrainz, args.buffer_trace, args.stable, args.connected))
             else:
                 with source.open(item) as src, target.open(item, "w") as dst:
                     shutil.copyfileobj(src, dst)
