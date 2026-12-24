@@ -2226,7 +2226,7 @@ def patch_connected_main(code):
     code = replace_once(code, 'return { lang, volume, playMode, version: import_electron15.app.getVersion() };',
                         'return { lang, volume, playMode, version: import_electron15.app.getVersion(), profile: profileInfo() };')
     code = replace_once(code, '    return fn(...args);\n  });\n}',
-        '''    if (profileDenied() && (["search","resolve","directUrl","ytLoad","vkStreamUrl","download","resolveYt","pairBegin","pairSyncNow"].includes(channel) ||
+        '''    if (profileDenied() && (["search","serverSearch","resolve","directUrl","ytLoad","vkStreamUrl","download","resolveYt","pairBegin","pairSyncNow"].includes(channel) ||
         (channel === "ytCommand" && args[0] === "play"))) throw new Error(t("Доступ ограничен"));
     return fn(...args);
   });
@@ -2275,7 +2275,8 @@ var openingMusic = null;''')
   }, SEARCH_LIMIT).catch(() => [])));
 ''' + code[end:]
     code = replace_once(code, '  handle("search", (q) => searchAll(str(q)));',
-        '''  handle("search", (q, id) => searchAll(str(q), Number(id)));
+        '''  handle("search", (q, id, at) => searchAll(str(q), Number(id), Number(at)));
+  handle("serverSearch", (q, id, at) => searchViaServer(str(q,200), Number(id), Number(at)));
   handle("cancelSearch", id => { if (currentSearch?.queryId === id) currentSearch.abort(); });''')
     return code
 
@@ -2300,6 +2301,12 @@ def patch_connected_renderer(code):
     code = code[:a] + fragment("search_renderer.js") + code[b:]
     code = replace_once(code, '    initUpdateNotifications();', '    initSearchResults();\n    initUpdateNotifications();')
     return add_translations(code, {"Повторить поиск": "Retry search",
+        "Искать через сервер": "Search via server",
+        "По нажатию сервер KabanMusic получит текст запроса и выполнит поиск в YouTube Music без входа в аккаунт.": "Clicking sends this query to the KabanMusic server to search YouTube Music without signing in.",
+        "Ищу через сервер…": "Searching via server…",
+        "Поиск занял больше восьми секунд. Можно повторить запрос.": "The search took over eight seconds. You can try again.",
+        "Сервер поиска недоступен. Попробуй позже.": "The search server is unavailable. Try again later.",
+        "Поиск через сервер завершён. Найдено — {0}": "Server search complete. Results — {0}",
         "Не ответили вовремя или недоступны — {0}": "Timed out or unavailable — {0}",
         "Ещё ищем — {0}": "Still searching — {0}"})
 
@@ -2307,6 +2314,7 @@ def patch_connected_renderer(code):
 def patch_connected_preload(code):
     return replace_once(code, '  search: inv("search"),', '''  search: inv("search"),
   cancelSearch: inv("cancelSearch"),
+  serverSearch: inv("serverSearch"),
   onSearchProgress: cb => { import_electron.ipcRenderer.on("searchProgress", (_event, data) => cb(data)); },''')
 
 

@@ -105,3 +105,37 @@ test("local-only profile uses no network requests, exposes no key and survives r
   assert.equal(updated.account,"");
   assert.equal(network.length,0);
 });
+test("only manual server search sends a query, with no profile or library data",async()=>{
+  const calls=[],stats=[];
+  const scope={
+    require,relayBase:"https://test.invalid",getStore:()=>({sourcePriority:["yt"]}),
+    sources:[],list:()=>[],rankHits:(_,rows)=>rows,mergeResults:lists=>lists.flat(),
+    track2:t=>t,capture:event=>stats.push(event),globalThis:{fetch:async(url,opts)=>{
+      calls.push({url,opts});
+      return {ok:true,json:async()=>({tracks:[{title:"Song",id:"123456abcde",artist:"Band",streamUrl:"ignored"}]})};
+    }}
+  };
+  const api=compile(scope,load("search_main")+"\ntraceSearch=capture; return {searchAll,searchViaServer}");
+  await api.searchAll("local only",1,Date.now());
+  assert.equal(calls.length,0);
+  await api.searchViaServer("expired",2,Date.now()-20000);
+  assert.equal(calls.length,0);
+  const result=await api.searchViaServer("manual",3,Date.now());
+  assert.equal(result.hits[0].source,"yt");
+  assert.equal(result.hits[0].streamUrl,undefined);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].url,"https://test.invalid/api/search");
+  assert.deepEqual(JSON.parse(calls[0].opts.body),{q:"manual"});
+  assert.deepEqual(Object.keys(calls[0].opts.headers).sort(),["content-type","x-kaban-search"]);
+  assert.equal(calls[0].opts.credentials,"omit");
+  assert.equal(calls[0].opts.redirect,"error");
+  assert.ok(!JSON.stringify(stats).includes("local only"));
+});
+test("manual results keep local tracks, append new songs and deduplicate YouTube IDs",()=>{
+  const add=compile({songKey:t=>t.title},load("search_renderer")+"\nreturn addManualHits");
+  const track=(source,id,title)=>({variants:[{source,id,title,artist:"Band"}]});
+  const before=[track("local","1","A"),track("yt","2","B")];
+  const after=add(before,[track("yt","3","A"),track("yt","2","Another title"),track("yt","4","C")]);
+  assert.equal(before[0].variants.length,1);
+  assert.deepEqual(after.map(h=>h.variants.map(t=>t.id)),[["1","3"],["2"],["4"]]);
+});

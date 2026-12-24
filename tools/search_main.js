@@ -55,11 +55,47 @@ function traceSearch(info) {
     await fs.appendFile(file, `${new Date().toISOString()} ${JSON.stringify(info)}\n`);
   })().catch(()=>{});
 }
-async function searchAll(query, id) {
+// This route is used only by the explicit server retry button in the search view.
+// Node's independent HTTP client needs no Chromium cookie store or account data.
+async function searchViaServer(query,id,askedAt) {
+  const q = query.trim();
+  currentSearch?.abort();
+  if (!q || q.length > 200 || Date.now()-askedAt > SEARCH_LIMIT) return {id,hits:[],failed:["YouTube Music"],pending:[]};
+  const controller = currentSearch = new AbortController();
+  controller.queryId = id;
+  const started = Date.now();
+  try {
+    const tracks = await searchDeadline(async signal=>{
+      const res = await globalThis.fetch(relayBase+"/api/search",{
+        method:"POST", redirect:"error", credentials:"omit", signal,
+        headers:{"content-type":"application/json","x-kaban-search":"manual"},
+        body:JSON.stringify({q})
+      });
+      if (!res.ok) throw Error("server unavailable");
+      const data = await res.json();
+      if (!Array.isArray(data.tracks)) throw Error("invalid results");
+      return data.tracks.slice(0,20).filter(tr=>typeof tr?.title==="string" && tr.title && /^[\w-]{11}$/.test(tr.id)).map(tr=>
+        track2({source:"yt",id:tr.id,title:tr.title.slice(0,500),artist:String(tr.artist||"").slice(0,500),
+          album:typeof tr.album==="string"?tr.album.slice(0,500):undefined,durationSec:tr.durationSec,
+          thumbnail:typeof tr.thumbnail==="string" && tr.thumbnail.length<=500 &&
+            /^https:\/\/(?:[\w-]+\.)*(?:ytimg\.com|googleusercontent\.com|ggpht\.com)\//.test(tr.thumbnail)?tr.thumbnail:undefined}));
+    }, SEARCH_LIMIT,controller.signal);
+    const hits = mergeResults([tracks],getStore().sourcePriority);
+    if (!controller.signal.aborted) traceSearch({manual:true,ms:Date.now()-started,count:hits.length});
+    return {id,hits,failed:[],pending:[]};
+  } catch {
+    if (!controller.signal.aborted) traceSearch({manual:true,ms:Date.now()-started,failed:true});
+    return {id,hits:[],failed:["YouTube Music"],pending:[]};
+  } finally {
+    if (currentSearch === controller) currentSearch = null;
+  }
+}
+async function searchAll(query, id, askedAt) {
   const q = query.trim();
   currentSearch?.abort();
   currentSearch = null;
   if (!q) return {id, hits:[], failed:[], pending:[]};
+  if (Date.now()-askedAt > SEARCH_LIMIT) return {id,hits:[],failed:sources.map(s=>s.name),pending:[]};
   const controller = currentSearch = new AbortController();
   controller.queryId = id;
   const started = Date.now();
