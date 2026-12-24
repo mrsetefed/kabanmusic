@@ -1761,6 +1761,10 @@ def patch_pairing_preload(code):
         '  profileSave: inv("profileSave"),\n'
         '  profileStatus: inv("profileStatus"),\n'
         '  profileCheck: inv("profileCheck"),\n'
+        '  profileErase: inv("profileErase"),\n'
+        '  profileReleases: inv("profileReleases"),\n'
+        '  playerStart: inv("playerStart"),\n'
+        '  playlistSource: inv("playlistSource"),\n'
         '  profileExit: inv("profileExit"),\n'
         '  onProfileChanged: cb => { import_electron.ipcRenderer.on("profileChanged", (_e, info) => cb(info)); },\n'
         '  onPhoneUpdates: cb => { import_electron.ipcRenderer.on("phoneUpdates", (_e, info) => cb(info)); },',
@@ -2226,13 +2230,15 @@ def patch_connected_main(code):
     code = replace_once(code, 'return { lang, volume, playMode, version: import_electron15.app.getVersion() };',
                         'return { lang, volume, playMode, version: import_electron15.app.getVersion(), profile: profileInfo() };')
     code = replace_once(code, '    return fn(...args);\n  });\n}',
-        '''    if (profileDenied() && (["search","serverSearch","resolve","directUrl","ytLoad","vkStreamUrl","download","resolveYt","pairBegin","pairSyncNow"].includes(channel) ||
-        (channel === "ytCommand" && args[0] === "play"))) throw new Error(t("Доступ ограничен"));
+        '''    if (profileDenied() && !["profileStatus","profileSave","profileCheck","profileErase","profileReleases","profileExit",
+          "startupPrefs","updateCheck","updateInstall","cancelSearch","bufferTrace"].includes(channel) &&
+        !(channel === "ytCommand" && ["pause","stop"].includes(args[0]))) throw new Error(t("Доступ ограничен"));
+    if (channel === "updateInstall" && requiredVersion && (!asset || newer(requiredVersion,asset.version)))
+      throw new Error(t("Нужная версия пока недоступна. Попробуй ещё раз."));
     return fn(...args);
   });
 }''')
-    code = replace_once(code, '  const toMini = show ?? !mini.isVisible();',
-                        '  const toMini = !profileDenied() && (show ?? !mini.isVisible());')
+    code = patch_access_main(code)
     start = code.index("async function search(query) {")
     end = code.index("  const out = [];", start)
     code = code[:start] + "function mergeMusicSearch(all2, songs, videos) {\n" + code[end:]
@@ -2251,10 +2257,11 @@ def patch_connected_main(code):
 }
 var openingMusic = null;''')
     code = replace_once(code, '''  const res = await sess().fetch(`https://api.vk.com/method/${method}?v=${API_V}&client_id=${WEB_APP}`, {''',
-        '''  const lookupSignal = method === "audio.search" ? searchScope.getStore() : null;
+        '''  const scopedRequest = method === "audio.search" || method === "audio.getPlaylists";
+  const lookupSignal = scopedRequest ? searchScope.getStore() : null;
   lookupSignal?.throwIfAborted();
   const res = await sess().fetch(`https://api.vk.com/method/${method}?v=${API_V}&client_id=${WEB_APP}`, {
-    ...(method === "audio.search" ? { signal: lookupSignal || AbortSignal.timeout(8000) } : {}),''')
+    ...(scopedRequest ? { signal: lookupSignal || AbortSignal.timeout(8000) } : {}),''')
     code = replace_once(code, 'const res = await sess().fetch(`https://login.${host}/?act=web_token`, {',
         'const res = await sess().fetch(`https://login.${host}/?act=web_token`, {\n      signal: AbortSignal.timeout(7000),')
     start = code.index("async function searchAll(query)")
@@ -2278,6 +2285,106 @@ var openingMusic = null;''')
         '''  handle("search", (q, id, at) => searchAll(str(q), Number(id), Number(at)));
   handle("serverSearch", (q, id, at) => searchViaServer(str(q,200), Number(id), Number(at)));
   handle("cancelSearch", id => { if (currentSearch?.queryId === id) currentSearch.abort(); });''')
+    return patch_playlist_sources_main(code)
+
+
+def patch_access_main(code):
+    # The first window only needs settings, access checks and the existing updater.
+    # Start media sessions, folder watchers and Discord after admission.
+    code = replace_once(code, '  createWindow();\n  initYt({', '''  createWindow();
+});
+let playerStarted = false;
+function startPlayerServices() {
+  if (playerStarted) return;
+  playerStarted = true;
+  initYt({''')
+    code = replace_once(code, '''  if (firstLink) void openLink(firstLink);
+});
+function finishWindowsStartup()''', '''  if (firstLink || pendingPlayerUrl) void openLink(pendingPlayerUrl || firstLink);
+  pendingPlayerUrl = null;
+}
+function finishWindowsStartup()''')
+    code = replace_once(code, 'async function openLink(url) {', '''var pendingPlayerUrl = null;
+async function openLink(url) {
+  if (!playerStarted) { pendingPlayerUrl = url; return; }
+  if (profileDenied()) return;''')
+    code = replace_once(code, '  if (uiReady) send3("openLink", l);',
+                         '  if (profileDenied()) return;\n  if (uiReady) send3("openLink", l);')
+    code = replace_once(code, '  handle("startupPrefs", () => {', '''  handle("playerStart", startPlayerServices);
+  handle("startupPrefs", () => {''')
+    code = replace_once(code,'    if (!fromUi(e) || uiReady) return;', '    if (!fromUi(e) || uiReady || profileDenied()) return;')
+    code = replace_once(code,'      if (!isLoginWindow) startEngine();', '      if (profileDenied()) return;\n      if (!isLoginWindow) startEngine();')
+    for protocol, handler in (("kaban-local", "serve"), ("kaban-vk", "serve2")):
+        old = f'protocol.handle("{protocol}", (req) => {handler}(req))'
+        code = replace_once(code, old, f'protocol.handle("{protocol}", (req) => profileDenied() ? new Response(null, {{status:403}}) : {handler}(req))')
+    code = replace_once(code,'function toggleMini(show) {','''function toggleMini(show) {
+  if (profileDenied() && show !== false) return showMain();''')
+    code = replace_once(code,'function toggleTrayPanel(show) {','''function toggleTrayPanel(show) {
+  if (profileDenied()) return showMain();''')
+    code = replace_once(code,'function mediaKey(k) {','function mediaKey(k) {\n  if (profileDenied()) return;')
+    code = replace_once(code,'    if (!fromMini(e)) return;\n    if (cmd === "like")',
+                         '    if (!fromMini(e) || profileDenied()) return;\n    if (cmd === "like")')
+    return code
+
+
+def patch_playlist_sources_main(code):
+    start = code.index("function load6() {")
+    end = code.index("function save3() {", start)
+    code = code[:start] + fragment("playlists_main.js") + "function load6() { return readPlaylistStore(); }\n" + code[end:]
+    code = replace_once(code, '  handle("myPlaylists", () => list3());',
+        '''  handle("myPlaylists", () => playlistSource("mine"));
+  handle("playlistSource", source => playlistSource(source));''')
+    code = replace_once(code, '  handle("playlists", () => playlists());', '  handle("playlists", async () => (await playlistSource("yt")) || []);')
+    code = replace_once(code, '  handle("vkPlaylists", () => playlists2());', '  handle("vkPlaylists", async () => (await playlistSource("vk")) || []);')
+    code = replace_once(code, '  ensureDownloads(() => all().filter((t2) => t2.downloaded).sort((a, b) => b.mtime - a.mtime));',
+        '''  try { ensureDownloadList(); } catch { playlistTrace("mine","initial-read-failed",Date.now()); }''')
+    code = replace_once(code, '    send3("accountChange");\n    return b.name;', '    send3("accountChange","vk");\n    return b.name;')
+    code = replace_once(code, '    await logout2();\n    send3("accountChange");', '    await logout2();\n    send3("accountChange","vk");')
+    code = replace_once(code, '    onAccountChange: () => {\n      send3("accountChange");', '    onAccountChange: () => {\n      send3("accountChange","yt");')
+    return code
+
+
+def patch_playlist_sources_renderer(code):
+    code = replace_once(code,"  var sidebarPlaylistLoad = 0;\n","")
+    start = code.index("  async function loadSidebarPlaylists()")
+    end = code.index("    const scroll = root.scrollTop;",start)
+    code = code[:start] + fragment("playlists_renderer.js") + code[end:]
+    code = replace_once(code,"    root.replaceChildren(...(groups.length ? groups :",'''    playlistNotices(groups);
+    root.replaceChildren(...(groups.length ? groups :''')
+    code = replace_once(code, '''    api.onAccountChange(() => {
+      void loadSidebarPlaylists();''','''    api.onAccountChange(source => {
+      resetPlaylistAccount(source);
+      void loadSidebarPlaylists();''')
+    code = replace_once(code,"  function myPlaylistsChanged(id) {\n    void loadSidebarPlaylists();",
+                         '  function myPlaylistsChanged(id) {\n    void loadSidebarPlaylists("mine");')
+    code = replace_once(code,"  async function addToPlaylist(e, t2) {",
+                         "  async function addToPlaylist(e, t2, refreshed = false) {")
+    code = replace_once(code,'''    const mine = (await api.myPlaylists().catch(() => [])).filter((p) => !p.system);
+    if (ytPlaylistsCache === null && (await api.status()).google.loggedIn) ytPlaylistsCache = await api.playlists().catch(() => null);''',
+        '''    const mine = (await api.myPlaylists().catch(() => sidebarSources.mine.value || [])).filter((p) => !p.system);
+    const ytPending = !refreshed && tracks.length === 1 && !ytPlaylistsCache &&
+      (!sidebarSources.yt.done || sidebarSources.yt.error || sidebarSources.yt.loading) ? refreshPlaylistSource("yt") : null;''')
+    code = replace_once(code,'''    openMenu(e.clientX, e.clientY, items);
+  }
+  function askText''','''    if (one && !ytPlaylistsCache && sidebarSources.yt.error)
+      items.push(null,[t("Повторить загрузку плейлистов YouTube"),()=>void addToPlaylist(e,t2)]);
+    openMenu(e.clientX,e.clientY,items);
+    if (ytPending) {
+      const menu=$("menu"), first=menu.firstElementChild;
+      void ytPending.then(()=>{
+        if (!menu.hidden && menu.firstElementChild===first && myProfile.phase==="ready" &&
+            (ytPlaylistsCache || sidebarSources.yt.error)) void addToPlaylist(e,t2,true);
+      });
+    }
+  }
+  function askText''')
+    code = replace_once(code,'          ytPlaylistsCache = null;\n          void loadSidebarPlaylists();',
+                         '          resetPlaylistAccount("yt");\n          void loadSidebarPlaylists("yt");')
+    code = replace_once(code,'''    const status = await api.status();
+    const results = await Promise.allSettled([
+      status.google?.loggedIn ? api.playlists() : [],
+      status.vk?.loggedIn ? api.vkPlaylists() : []
+    ]);''','''    const results = await Promise.allSettled([playlistRequest("yt"),playlistRequest("vk")]);''')
     return code
 
 
@@ -2288,14 +2395,28 @@ def patch_connected_renderer(code):
     code = replace_once(code, '      h("h1", {}, hello),', '      profileGreeting(hello),')
     code = replace_once(code, '    APP_VERSION = prefs?.version ?? "";',
                         '    APP_VERSION = prefs?.version ?? "";\n    myProfile = prefs?.profile || {};')
-    code = replace_once(code, '    initUpdateNotifications();', '    initProfile();\n    initUpdateNotifications();')
+    code = replace_once(code, '    document.querySelectorAll(".nav").forEach((b) => b.addEventListener("click", () => go(b.dataset.view)));',
+        '''    await initProfile();
+    await api.playerStart();
+    document.querySelectorAll(".nav").forEach((b) => b.addEventListener("click", () => go(b.dataset.view)));''')
+    code = replace_once(code, '  void init();\n})();', '''  void init().catch(e=>{
+    document.body.dataset.profileLock="";
+    profilePage("profileError",t("Не удалось запустить плеер"),h("p",{},errMsg(e)),
+      h("button",{class:"btn primary",onclick:()=>location.reload()},t("Перезапустить окно")),
+      h("button",{class:"btn",onclick:()=>void api.profileExit()},t("Выйти")));
+  });
+})();''')
     code = replace_once(code, '      phoneConn(s),\n', '')
     code = replace_once(code, '      listenBrainzConnection(s.listenBrainz, conn, logo),',
                         '      profileConnection(s, conn, logo),\n      phoneConn(s),\n      listenBrainzConnection(s.listenBrainz, conn, logo),')
     for anchor in ('    async playIndex(i, skipped = 0, alreadyScrobbled = false) {', '    play() {'):
-        code = replace_once(code, anchor, anchor + '\n      if (myProfile.blocked) return;')
+        code = replace_once(code, anchor, anchor + '\n      if (myProfile.phase !== "ready") return;')
     code = replace_once(code, '  function go(v, push = true) {',
-                        '  function go(v, push = true) {\n    if (v !== "search") cancelSearchView?.();')
+                        '  function go(v, push = true) {\n    if (myProfile.phase !== "ready") return;\n    if (v !== "search") cancelSearchView?.();')
+    for anchor in ('    api.onTrayLike(async () => {','    api.onMediaKey((k) => {','  api.onOpenLink((l) => {',
+                   '    document.addEventListener("keydown", (e) => {\n      if (e.target.closest("dialog.playlist-picker")) return;'):
+        code = replace_once(code,anchor,anchor+'\n      if (myProfile.phase !== "ready") return;')
+    code = patch_playlist_sources_renderer(code)
     a = code.index("  function viewSearch() {")
     b = code.index("  var PICK_KEY", a)
     code = code[:a] + fragment("search_renderer.js") + code[b:]
@@ -2312,6 +2433,8 @@ def patch_connected_renderer(code):
 
 
 def patch_connected_preload(code):
+    code = replace_once(code, 'import_electron.ipcRenderer.on("accountChange", () => cb());',
+                        'import_electron.ipcRenderer.on("accountChange", (_e, source) => cb(source));')
     return replace_once(code, '  search: inv("search"),', '''  search: inv("search"),
   cancelSearch: inv("cancelSearch"),
   serverSearch: inv("serverSearch"),
@@ -2395,6 +2518,9 @@ def patch_asar(asar, version=None, ui_fix=False, pairing=False, youtube_single_p
         chain("dist/main.js", patch_connected_main)
         chain("dist/renderer/app.js", patch_connected_renderer)
         chain("dist/preload.js", patch_connected_preload)
+        chain("dist/renderer/index.html", lambda html: replace_once(html, "<body>",
+              '<body data-profile-lock>\n  <div id="profileGate"></div>'))
+        chain("dist/renderer/styles.css", lambda css: css + "\n" + (PAIRING_DIR / "pc" / "profile.css").read_text(encoding="utf-8"))
     for path, item in sorted(entries(header["files"]), key=lambda entry: int(entry[1]["offset"])):
         start = base + int(item["offset"])
         data = asar[start:start + item["size"]]

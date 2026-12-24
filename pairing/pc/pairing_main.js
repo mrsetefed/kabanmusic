@@ -93,12 +93,13 @@ async function phoneStart() {
   let c = phoneConfig(), invite;
   if (!c) {
     const p = localProfile();
-    const owner = p.shared ? deviceKey(p.key) : null;
+    if (profileDenied()) throw new Error(t("Доступ ограничен"));
+    const owner = deviceKey(p.key);
     invite = await relayCall("pair","POST",{},owner,true);
     if (!validRelayKey(invite.key) || !/^[a-f0-9]{32}$/.test(invite.pair)) throw new Error(t("Ошибка привязки телефона"));
     try {
-      if (profileDenied() || (owner && !localProfile().shared)) throw new Error(t("Профиль изменён. Повтори привязку."));
-      saveStore({pairing:{protocol:2,pair:invite.pair,key:privateSetting(invite.key),linked:false,owned:!!owner}});
+      if (profileDenied() || localProfile().id !== p.id) throw new Error(t("Профиль изменён. Повтори привязку."));
+      saveStore({pairing:{protocol:2,pair:invite.pair,key:privateSetting(invite.key),linked:false,owned:true}});
     } catch (e) {
       await relayCall(invite.pair,"DELETE",null,invite.key).catch(()=>{});
       throw e;

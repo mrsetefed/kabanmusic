@@ -19,7 +19,8 @@ function musicFetch(input, init) {
   let path;
   try { path = new URL(input.url ?? input).pathname; } catch {}
   const boot = path === "/sw.js_data" || path === "/youtubei/v1/config";
-  const lookup = path === "/youtubei/v1/search";
+  const lookup = path === "/youtubei/v1/search" ||
+    (path === "/youtubei/v1/browse" && !!searchScope.getStore());
   if (!boot && !lookup) return ytSession.fetch(input, init);
   const signals = [AbortSignal.timeout(boot ? 2300 : 6500), init?.signal, input?.signal, lookup && searchScope.getStore()].filter(Boolean);
   return ytSession.fetch(input, { ...init, signal: AbortSignal.any(signals) });
@@ -68,9 +69,13 @@ async function searchViaServer(query,id,askedAt) {
     const tracks = await searchDeadline(async signal=>{
       const res = await globalThis.fetch(relayBase+"/api/search",{
         method:"POST", redirect:"error", credentials:"omit", signal,
-        headers:{"content-type":"application/json","x-kaban-search":"manual"},
+        headers:{"content-type":"application/json","x-kaban-search":"manual","x-kaban-version":desktopVersion()},
         body:JSON.stringify({q})
       });
+      if (res.status === 426) {
+        const info = await res.json();
+        if (isOutdated(info.minimum)) setRequiredVersion(info.minimum);
+      }
       if (!res.ok) throw Error("server unavailable");
       const data = await res.json();
       if (!Array.isArray(data.tracks)) throw Error("invalid results");

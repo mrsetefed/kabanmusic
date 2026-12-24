@@ -88,27 +88,161 @@ test("canceling a request aborts its own source operations",async()=>{
   await assert.rejects(run);
   assert.ok(signal.aborted);
 });
-test("local-only profile uses no network requests, exposes no key and survives restart",async()=>{
-  const state={}, network=[];
-  const deps={require,t:s=>s,str:s=>s,getStore:()=>state,saveStore:v=>Object.assign(state,v),send3:()=>{},
-    encrypt:k=>"enc:"+k,decrypt:k=>k.slice(4),import_electron15:{net:{fetch:async()=>{network.push(1);throw Error("unexpected")}}}};
-  const init=()=>compile(deps,load("../pairing/pc/profile_main")+"\nreturn {profileInfo,saveKabanProfile,checkKabanProfile}");
-  const a=init();
-  const first=a.profileInfo();
+function profiles() {
+  const state={},requests=[],events=[];
+  let saved=null,blocked=false,offline=false,version="0.18.19",stops=0;
+  const newer=(a,b)=>a.localeCompare(b,undefined,{numeric:true})>0;
+  const deps={require,t:s=>s,str:s=>s,newer,getStore:()=>state,saveStore:v=>Object.assign(state,v),send3:(_,p)=>events.push(p),
+    encrypt:k=>"enc:"+k,decrypt:k=>k.slice(4),phoneConfig:()=>state.pairing,
+    command:async()=>{stops++},mini:null,trayPanel:null,currentSearch:null,syncWindowsMediaKeys:()=>{},
+    import_electron15:{app:{getVersion:()=>"0.18.19"},net:{fetch:async(url,o)=>{
+      const endpoint=url.split("/").pop();
+      requests.push({endpoint,opts:o});
+      assert.equal(o.redirect,"error");
+      assert.equal(o.credentials,"omit");
+      assert.equal(o.headers["x-kaban-version"],"0.18.19");
+      if(offline)throw Error("unreachable");
+      if(endpoint==="version")return Response.json({minimum:version});
+      assert.equal(endpoint,"profile");
+      if(o.method==="DELETE"){saved=null;return Response.json({blocked})}
+      if(newer(version,"0.18.19"))return Response.json({minimum:version},{status:426});
+      if(o.method==="POST")saved=JSON.parse(o.body);
+      if(!saved&&!blocked)return Response.json({missing:true,blocked:false});
+      return Response.json({id:state.kabanProfile.id,blocked,owned:!!saved?.pair});
+    }}}};
+  const open=()=>compile(deps,load("../pairing/pc/profile_main")+
+    "\nreturn {profileInfo,profileDenied,saveKabanProfile,eraseKabanProfile,checkKabanProfile}");
+  return {open,state,requests,events,setBlock:v=>blocked=v,setOffline:v=>offline=v,setVersion:v=>version=v,stops:()=>stops};
+}
+test("mandatory registration, no hidden upload of a legacy local name, no skip or empty name",async()=>{
+  const h=profiles(),p=h.open(),first=p.profileInfo();
   assert.match(first.id,/^[a-f0-9]{32}$/);
-  assert.equal(first.shared,false);
   assert.ok(!first.key);
-  await a.saveKabanProfile({label:"Local",shared:false,account:"vk"});
-  const updated=await init().checkKabanProfile();
-  assert.equal(updated.id,first.id);
-  assert.equal(updated.label,"Local");
-  assert.equal(updated.account,"");
-  assert.equal(network.length,0);
+  Object.assign(h.state.kabanProfile,{label:"Local",asked:true,shared:false});
+  assert.equal((await p.checkKabanProfile()).phase,"register");
+  assert.equal(h.requests.length,1);
+  assert.equal(h.requests[0].endpoint,"version");
+  assert.ok(!JSON.stringify(h.requests).includes("Local"));
+  assert.equal(h.requests[0].opts.headers["x-profile-key"],undefined);
+  for(const form of [{shared:false,label:"Name"},{label:"\u200b\u2800 "},{label:" \n "},{label:"\u0301"}])
+    await assert.rejects(p.saveKabanProfile(form));
+  assert.equal(h.requests.length,1);
+  h.setOffline(true);await assert.rejects(p.saveKabanProfile({label:"Name"}));
+  assert.ok(p.profileDenied());
+  h.setOffline(false);
+  const user=await p.saveKabanProfile({label:" Alex "});
+  assert.equal(user.label,"Alex");
+  assert.equal(user.phase,"ready");
+  assert.equal(user.shared,true);
+  assert.equal(user.id,first.id);
+  assert.ok(!p.profileDenied());
+  assert.ok(!h.events.some(e=>e.key));
+  assert.deepEqual(JSON.parse(h.requests.at(-1).opts.body),{label:"Alex",account:"",version:"0.18.19"});
+  const restart=h.open();
+  assert.ok(restart.profileDenied());
+  h.setOffline(true);await assert.rejects(restart.checkKabanProfile());
+  assert.ok(restart.profileDenied());
+  h.setOffline(false);
+  assert.equal((await restart.checkKabanProfile()).id,first.id);
+  assert.ok(!restart.profileDenied());
+});
+test("legacy pair migrates once and profile deletion returns to registration without lifting a ban",async()=>{
+  const h=profiles(),p=h.open();
+  const first=p.profileInfo();
+  h.state.pairing={protocol:2,pair:"1".repeat(32),key:"2".repeat(64)};
+  await p.saveKabanProfile({label:"Test"});
+  assert.ok(h.state.pairing.owned);
+  assert.equal(h.requests.at(-1).opts.headers["x-pair-key"],h.state.pairing.key);
+  h.setBlock(true);
+  assert.equal((await p.checkKabanProfile()).phase,"blocked");
+  assert.equal(h.stops(),1);
+  await assert.rejects(p.saveKabanProfile({label:"Other"}));
+  assert.equal((await p.eraseKabanProfile()).phase,"blocked");
+  assert.equal(h.state.pairing,undefined);
+  assert.equal((await p.checkKabanProfile()).phase,"blocked");
+  h.setBlock(false);
+  assert.equal((await p.checkKabanProfile()).phase,"register");
+  assert.ok(p.profileDenied());
+  assert.equal((await p.saveKabanProfile({label:"Return"})).id,first.id);
+  assert.equal((await p.eraseKabanProfile()).phase,"register");
+  assert.ok(p.profileDenied());
+});
+test("a version floor stops playback independently of an administrator ban and permits rollback",async()=>{
+  const h=profiles(),p=h.open();
+  await p.saveKabanProfile({label:"User"});
+  h.setVersion("0.18.100");
+  const result=await p.checkKabanProfile();
+  assert.equal(result.phase,"update");
+  assert.equal(result.minimum,"0.18.100");
+  assert.equal(result.blocked,false);
+  assert.ok(p.profileDenied());
+  assert.equal(h.stops(),1);
+  h.setVersion("0.18.19");
+  assert.equal((await p.checkKabanProfile()).phase,"ready");
+  h.setBlock(true);
+  assert.equal((await p.checkKabanProfile()).phase,"blocked");
+  h.setVersion("0.18.20");
+  assert.equal((await p.checkKabanProfile()).phase,"update");
+  h.setVersion("0.18.19");
+  assert.equal((await p.checkKabanProfile()).phase,"blocked");
+  assert.ok(p.profileDenied());
+});
+test("a lower minimum notifies the first-run screen before a profile exists",async()=>{
+  const h=profiles(),p=h.open();
+  h.setVersion("0.18.20");
+  await p.checkKabanProfile();
+  assert.equal(h.events.at(-1).phase,"update");
+  h.setVersion("0.18.19");
+  await p.checkKabanProfile();
+  assert.equal(h.events.at(-1).phase,"register");
+  assert.ok(p.profileDenied());
+  assert.ok(h.requests.every(r=>r.endpoint==="version"&&!r.opts.headers["x-profile-key"]));
+});
+test("unreadable and malformed playlist files stay untouched and can be retried",async()=>{
+  let raw=Error("read error"),writes=0,lists=null;
+  const scope={t:s=>s,file4:()=>"test",import_node_fs9:{readFileSync:()=>{if(raw instanceof Error)throw raw;return raw}},
+    ensureDownloads:()=>{if(!api.readPlaylistStore().length)writes++},list3:()=>api.readPlaylistStore()};
+  const api=compile(scope,"let lists=null;\n"+load("playlists_main")+"\nplaylistTrace=()=>{};return {readPlaylistStore,playlistSource}");
+  for(const data of [raw,"broken",'{"not":"an array"}','[{"id":"broken"}]']){
+    raw=data;
+    await assert.rejects(api.playlistSource("mine"));
+    assert.equal(writes,0);
+  }
+  raw='[{"id":"saved","tracks":[]}]';
+  assert.equal((await api.playlistSource("mine"))[0].id,"saved");
+  assert.equal(writes,0);
+});
+test("playlist sources update independently, keep successful rows on errors and ignore superseded replies",async()=>{
+  const replies=[];
+  let first,late;
+  const scope={api:{myPlaylists:async()=>[{id:"local"}],playlistSource:s=>s==="yt"?new Promise(r=>first=r):never()},
+    clearTimeout,setTimeout:(fn,delay)=>{const handle=setTimeout(fn,delay);handle.unref();return handle},
+    myProfile:{phase:"ready"},t:s=>s,draw:()=>replies.push(1)};
+  const src=load("playlists_renderer").split("function playlistNotices")[0];
+  const ui=compile(scope,"let ytPlaylistsCache=null; const renderSidebarPlaylists=draw;\n"+src+
+    "\nreturn {loadSidebarPlaylists,sidebarSources,resetPlaylistAccount}");
+  await ui.loadSidebarPlaylists();
+  assert.equal(ui.sidebarSources.mine.value[0].id,"local");
+  assert.ok(ui.sidebarSources.vk.loading&&ui.sidebarSources.yt.loading);
+  first([{id:"yt"}]);await ui.sidebarSources.yt.loading;
+  scope.api.playlistSource=async()=>{throw Error("offline")};
+  await ui.loadSidebarPlaylists("yt");
+  assert.equal(ui.sidebarSources.yt.value[0].id,"yt");
+  assert.equal(ui.sidebarSources.yt.error,true);
+  scope.api.playlistSource=()=>new Promise(r=>late=r);
+  const old=ui.loadSidebarPlaylists("yt");
+  ui.resetPlaylistAccount("yt");
+  scope.api.playlistSource=async()=>[{id:"replaced"}];
+  await ui.loadSidebarPlaylists("yt");
+  late([{id:"obsolete"}]);await old;
+  assert.equal(ui.sidebarSources.yt.value[0].id,"replaced");
+  assert.equal(ui.sidebarSources.mine.value[0].id,"local");
+  assert.ok(replies.length>2);
 });
 test("only manual server search sends a query, with no profile or library data",async()=>{
   const calls=[],stats=[];
   const scope={
-    require,relayBase:"https://test.invalid",getStore:()=>({sourcePriority:["yt"]}),
+    require,desktopVersion:()=>"0.18.19",relayBase:"https://test.invalid",getStore:()=>({sourcePriority:["yt"]}),
     sources:[],list:()=>[],rankHits:(_,rows)=>rows,mergeResults:lists=>lists.flat(),
     track2:t=>t,capture:event=>stats.push(event),globalThis:{fetch:async(url,opts)=>{
       calls.push({url,opts});
@@ -126,7 +260,7 @@ test("only manual server search sends a query, with no profile or library data",
   assert.equal(calls.length,1);
   assert.equal(calls[0].url,"https://test.invalid/api/search");
   assert.deepEqual(JSON.parse(calls[0].opts.body),{q:"manual"});
-  assert.deepEqual(Object.keys(calls[0].opts.headers).sort(),["content-type","x-kaban-search"]);
+  assert.deepEqual(Object.keys(calls[0].opts.headers).sort(),["content-type","x-kaban-search","x-kaban-version"]);
   assert.equal(calls[0].opts.credentials,"omit");
   assert.equal(calls[0].opts.redirect,"error");
   assert.ok(!JSON.stringify(stats).includes("local only"));
