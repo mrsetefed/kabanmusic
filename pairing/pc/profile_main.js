@@ -1,6 +1,7 @@
 // Only the PC talks to the profile route. No hardware identifiers, tokens or library data.
 const relayBase = "https://48.102.166.41";
 const deviceCrypto = require("node:crypto");
+const offlinePublicKey = "__OFFLINE_PUBLIC_KEY__";
 const relayDigest = s => deviceCrypto.createHash("sha256").update(s).digest("hex");
 const validRelayKey = s => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
 function privateSetting(secret) {
@@ -26,10 +27,11 @@ async function relayCall(path, method = "GET", body, key, profile = false, pcKey
   try {
     res = await import_electron15.net.fetch(relayBase + "/api/" + path, {
       method, headers, credentials:"omit", redirect:"error", cache:"no-store",
-      body:body ? JSON.stringify(body) : void 0, signal:AbortSignal.timeout(9000)
+      body:body ? JSON.stringify(body) : void 0, signal:AbortSignal.timeout(
+        path === "profile" && method === "GET" && getStore().kabanProfile?.localPermit ? 4000 : 9000)
     });
   } catch {
-    throw new Error(t("Нет связи с сервером KabanMusic. Попробуй ещё раз."));
+    throw Object.assign(new Error(t("Нет связи с сервером KabanMusic. Попробуй ещё раз.")),{unreachable:true});
   }
   if (res.status === 426) {
     const result = await res.json();
@@ -40,8 +42,13 @@ async function relayCall(path, method = "GET", body, key, profile = false, pcKey
     throw new Error(t("Обнови KabanMusic, чтобы продолжить."));
   }
   if (!res.ok) throw Object.assign(new Error(res.status === 403 ? t("Доступ ограничен") :
-    res.status === 429 ? t("Слишком много запросов. Попробуй позже.") : t("Сервер KabanMusic вернул ошибку {0}", res.status)), {status:res.status});
-  return res.json();
+    res.status === 429 ? t("Слишком много запросов. Попробуй позже.") : t("Сервер KabanMusic вернул ошибку {0}", res.status)), {status:res.status,unreachable:res.status>=500});
+  try {return await res.json();}
+  catch(err) {
+    if (err.name==="AbortError" || err.name==="TimeoutError" || err.name==="TypeError")
+      throw Object.assign(new Error(t("Нет связи с сервером KabanMusic. Попробуй ещё раз.")),{unreachable:true});
+    throw err;
+  }
 }
 function localProfile() {
   let p = getStore().kabanProfile;
@@ -51,12 +58,14 @@ function localProfile() {
       label:"", account:"", shared:false, asked:false, blocked:false };
     saveStore({kabanProfile:p});
   }
+  if (!requiredVersion && isOutdated(p.minimum)) requiredVersion=p.minimum;
   return p;
 }
 const desktopVersion = () => import_electron15.app.getVersion();
 const isOutdated = minimum => typeof minimum === "string" && /^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(minimum) && newer(minimum,desktopVersion());
 const visibleName = label => typeof label === "string" && /[^\p{C}\p{Z}\p{M}\u2800\u3164\uffa0]/u.test(label);
 let verifiedProfile = "";
+let localOnly = false;
 let requiredVersion = "";
 let savingProfile = false;
 let checkingProfile = null;
@@ -64,17 +73,31 @@ function profileDenied() {
   const p = getStore().kabanProfile;
   return !!requiredVersion || !verifiedProfile || p?.id !== verifiedProfile || !p.shared || p.blocked || !visibleName(p.label);
 }
+function networkDenied() {
+  return localOnly || profileDenied();
+}
+function validLocalPermit(p,permit) {
+  if (!p || typeof permit!=="string" || !/^[A-Za-z0-9_-]{86}$/.test(permit)) return false;
+  try {
+    const id=relayDigest("kaban-profile:"+deviceKey(p.key)).slice(0,32);
+    return p.id===id && deviceCrypto.verify(null,Buffer.from("kabanmusic-local-v1:"+id),
+      offlinePublicKey,Buffer.from(permit,"base64url"));
+  } catch {return false;}
+}
+function mayPlayLocally(p) {
+  return !requiredVersion && !p.blocked && p.shared && visibleName(p.label) && validLocalPermit(p,p.localPermit);
+}
 function profileInfo() {
   const {id,label,account,shared,blocked} = localProfile();
   const phase = requiredVersion ? "update" : blocked ? "blocked" :
     !shared || !visibleName(label) ? "register" : profileDenied() ? "checking" : "ready";
-  return {id,label,account,shared,blocked,phase,minimum:requiredVersion,linkedPhone:!!getStore().pairing?.owned};
+  return {id,label,account,shared,blocked,phase,offline:phase==="ready"&&localOnly,
+    minimum:requiredVersion,linkedPhone:!!getStore().pairing?.owned};
 }
 function publishProfile(wasOpen) {
   const info = profileInfo();
   if (wasOpen && profileDenied()) {
-    currentSearch?.abort();
-    void command("stop").catch(()=>{});
+    pauseNetworkServices();
     syncWindowsMediaKeys(false);
     if (trayPanel && !trayPanel.isDestroyed()) trayPanel.hide();
     if (mini && !mini.isDestroyed() && mini.isVisible()) toggleMini(false);
@@ -87,15 +110,22 @@ function setRequiredVersion(value) {
   const wasOpen = !profileDenied();
   requiredVersion = value;
   verifiedProfile = "";
+  localOnly = false;
+  const p=getStore().kabanProfile;
+  if (p) saveStore({kabanProfile:{...p,minimum:value||undefined,localPermit:undefined}});
   publishProfile(wasOpen);
 }
 function recordProfile(next, clearPhone = false) {
   const wasOpen = !profileDenied();
+  const wasOffline = localOnly;
   const prev = getStore().kabanProfile;
+  if (!next.shared || next.blocked || !visibleName(next.label)) next.localPermit=undefined;
   if (clearPhone || Object.keys(next).some(k=>next[k]!==prev?.[k])) {
     saveStore({kabanProfile:next,...(clearPhone ? {pairing:void 0} : {})});
   }
   verifiedProfile = next.shared && !next.blocked && visibleName(next.label) ? next.id : "";
+  localOnly = false;
+  if ((wasOffline || !wasOpen) && !profileDenied()) resumeNetworkServices();
   return publishProfile(wasOpen);
 }
 function validProfileResponse(result,p) {
@@ -109,11 +139,12 @@ async function sendKabanProfile(p,label,account) {
   if (result.update || requiredVersion) return profileInfo();
   validProfileResponse(result,p);
   if (result.owned && c && getStore().pairing?.pair === c.pair) saveStore({pairing:{...getStore().pairing,owned:true}});
-  return recordProfile({...p,label,account,version,asked:true,shared:true,blocked:result.blocked});
+  return recordProfile({...p,label,account,version,asked:true,shared:true,blocked:result.blocked,
+    localPermit:validLocalPermit(p,result.localPermit)?result.localPermit:undefined});
 }
 async function saveKabanProfile(form) {
   if (savingProfile) throw new Error(t("Дождись сохранения профиля"));
-  if (requiredVersion || localProfile().blocked || form?.shared === false) throw new Error(t("Доступ ограничен"));
+  if (localOnly || requiredVersion || localProfile().blocked || form?.shared === false) throw new Error(t("Доступ ограничен"));
   savingProfile = true;
   try {
     const p = localProfile();
@@ -152,13 +183,14 @@ async function eraseKabanProfile() {
 function checkKabanProfile() {
   if (checkingProfile) return checkingProfile;
   if (savingProfile) return Promise.resolve(profileInfo());
-  const p = localProfile();
+  let p = localProfile();
   checkingProfile = (async()=>{
     if (requiredVersion || (!p.shared && !p.blocked)) {
       const status = await relayCall("version");
       if (savingProfile || p !== getStore().kabanProfile) return profileInfo();
       if (!/^\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(status?.minimum)) throw new Error(t("Не удалось проверить профиль"));
       setRequiredVersion(isOutdated(status.minimum) ? status.minimum : "");
+      p = localProfile();
       if (requiredVersion || (!p.shared && !p.blocked)) return profileInfo();
     }
     const result = await relayCall("profile","GET",null,deviceKey(p.key),true);
@@ -172,10 +204,29 @@ function checkKabanProfile() {
       try {return await sendKabanProfile(p,p.label,p.account);}
       finally {savingProfile = false;}
     }
-    if (verifiedProfile === p.id && !result.blocked && !p.blocked) return profileInfo();
+    const localPermit=validLocalPermit(p,result.localPermit)?result.localPermit:undefined;
+    if (!localOnly && verifiedProfile === p.id && !result.blocked && !p.blocked && p.localPermit===localPermit) return profileInfo();
     if (result.blocked && p.blocked) return profileInfo();
-    return recordProfile({...p,blocked:result.blocked});
-  })().finally(()=>{checkingProfile = null;});
+    return recordProfile({...p,blocked:result.blocked,localPermit});
+  })().catch(err=>{
+    if (savingProfile || p !== getStore().kabanProfile) return profileInfo();
+    if (err.unreachable && mayPlayLocally(p)) {
+      if (localOnly) return profileInfo();
+      const wasOpen=!profileDenied();
+      localOnly=true;
+      verifiedProfile=p.id;
+      if (wasOpen) pauseNetworkServices();
+      return publishProfile(wasOpen);
+    }
+    if (err.status===401 || err.status===403) {
+      const wasOpen=!profileDenied();
+      verifiedProfile="";
+      localOnly=false;
+      saveStore({kabanProfile:{...p,localPermit:undefined}});
+      publishProfile(wasOpen);
+    }
+    throw err;
+  }).finally(()=>{checkingProfile = null;});
   return checkingProfile;
 }
 function registerProfile() {

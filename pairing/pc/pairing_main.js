@@ -54,11 +54,11 @@ function phoneApply(action) {
 }
 async function phoneSync() {
   const c = phoneConfig();
-  if (!c || profileDenied()) return;
+  if (!c || networkDenied()) return;
   let changes = 0, missing = 0, failed = 0;
   try {
     const res = await phoneCall(c,"pull");
-    if (getStore().pairing?.pair !== c.pair || profileDenied()) return;
+    if (getStore().pairing?.pair !== c.pair || networkDenied()) return;
     if (res.linked !== c.linked) saveStore({pairing:{...getStore().pairing,linked:!!res.linked}});
     phoneState.expires = res.expires || 0;
     phoneState.pending = res.pending;
@@ -77,7 +77,7 @@ async function phoneSync() {
     }
     if (missing) send3("notice",{text:t("Не удалось добавить трек с телефона. Плейлист уже удалён."),error:true});
     if (ids.length) phoneState.pending = (await phoneCall(c,"ack",{ids})).pending;
-    if (getStore().pairing?.pair !== c.pair || profileDenied()) return;
+    if (getStore().pairing?.pair !== c.pair || networkDenied()) return;
     await phoneCatalog(c);
     phoneState.sync = Date.now();
     phoneState.error = failed ? t("Не все действия сохранены. Повторим автоматически.") : "";
@@ -93,12 +93,12 @@ async function phoneStart() {
   let c = phoneConfig(), invite;
   if (!c) {
     const p = localProfile();
-    if (profileDenied()) throw new Error(t("Доступ ограничен"));
+    if (networkDenied()) throw new Error(t("Доступ ограничен"));
     const owner = deviceKey(p.key);
     invite = await relayCall("pair","POST",{},owner,true);
     if (!validRelayKey(invite.key) || !/^[a-f0-9]{32}$/.test(invite.pair)) throw new Error(t("Ошибка привязки телефона"));
     try {
-      if (profileDenied() || localProfile().id !== p.id) throw new Error(t("Профиль изменён. Повтори привязку."));
+      if (networkDenied() || localProfile().id !== p.id) throw new Error(t("Профиль изменён. Повтори привязку."));
       saveStore({pairing:{protocol:2,pair:invite.pair,key:privateSetting(invite.key),linked:false,owned:true}});
     } catch (e) {
       await relayCall(invite.pair,"DELETE",null,invite.key).catch(()=>{});
@@ -142,7 +142,7 @@ function registerPhone() {
   });
   phoneNext = Date.now()+4000;
   setInterval(()=>{
-    if (!getStore().pairing || phoneBusy || profileDenied() || Date.now() < phoneNext) return;
+    if (!getStore().pairing || phoneBusy || networkDenied() || Date.now() < phoneNext) return;
     phoneNext = Date.now()+(phoneState.expires>Date.now()?2000:20000);
     void phoneJob(phoneSync).catch(e=>{phoneState.error=e.message;});
   },1000).unref();

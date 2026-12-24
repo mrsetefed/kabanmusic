@@ -1743,8 +1743,10 @@ PAIRING_DIR = ROOT / "pairing"
 
 
 def patch_pairing_main(code):
-    modules = ["profile_main.js", "pairing_main.js"]
+    modules = ["profile_main.js", "offline_main.js", "pairing_main.js"]
     fragment = "\n".join((PAIRING_DIR / "pc" / f).read_text(encoding="utf-8") for f in modules)
+    pem = (PAIRING_DIR / "pc" / "offline-public.pem").read_text(encoding="ascii")
+    fragment = replace_once(fragment, '"__OFFLINE_PUBLIC_KEY__"', json.dumps(pem))
     return replace_once(code, "function registerIpc() {", fragment + "\nfunction registerIpc() {\n  registerProfile();\n  registerPhone();")
 
 
@@ -2233,6 +2235,10 @@ def patch_connected_main(code):
         '''    if (profileDenied() && !["profileStatus","profileSave","profileCheck","profileErase","profileReleases","profileExit",
           "startupPrefs","updateCheck","updateInstall","cancelSearch","bufferTrace"].includes(channel) &&
         !(channel === "ytCommand" && ["pause","stop"].includes(args[0]))) throw new Error(t("Доступ ограничен"));
+    if (localOnly) {
+      if (["nowPlaying","scrobble","listenBrainzListen"].includes(channel)) return false;
+      if (!localIpc(channel,args)) throw new Error(t("В автономном режиме доступна только музыка на компьютере."));
+    }
     if (channel === "updateInstall" && requiredVersion && (!asset || newer(requiredVersion,asset.version)))
       throw new Error(t("Нужная версия пока недоступна. Попробуй ещё раз."));
     return fn(...args);
@@ -2291,11 +2297,19 @@ var openingMusic = null;''')
 def patch_access_main(code):
     # The first window only needs settings, access checks and the existing updater.
     # Start media sessions, folder watchers and Discord after admission.
-    code = replace_once(code, '  createWindow();\n  initYt({', '''  createWindow();
+    code = replace_once(code, '  init(() => send3("localChange"));\n  ensureDownloads(() => all().filter((t2) => t2.downloaded).sort((a, b) => b.mtime - a.mtime));', '')
+    code = replace_once(code, '  createWindow();\n  initYt({', '''  protectOfflineMedia();
+  createWindow();
 });
 let playerStarted = false;
 function startPlayerServices() {
-  if (playerStarted) return;
+  if (profileDenied()) return;
+  if (!localPlayerStarted) {
+    localPlayerStarted=true;
+    init(() => send3("localChange"));
+    ensureDownloads(() => all().filter((t2) => t2.downloaded).sort((a, b) => b.mtime - a.mtime));
+  }
+  if (playerStarted || localOnly) return;
   playerStarted = true;
   initYt({''')
     code = replace_once(code, '''  if (firstLink) void openLink(firstLink);
@@ -2306,17 +2320,42 @@ function finishWindowsStartup()''', '''  if (firstLink || pendingPlayerUrl) void
 function finishWindowsStartup()''')
     code = replace_once(code, 'async function openLink(url) {', '''var pendingPlayerUrl = null;
 async function openLink(url) {
+  if (localOnly) return;
   if (!playerStarted) { pendingPlayerUrl = url; return; }
-  if (profileDenied()) return;''')
+  if (networkDenied()) return;''')
     code = replace_once(code, '  if (uiReady) send3("openLink", l);',
-                         '  if (profileDenied()) return;\n  if (uiReady) send3("openLink", l);')
+                         '  if (networkDenied()) return;\n  if (uiReady) send3("openLink", l);')
     code = replace_once(code, '  handle("startupPrefs", () => {', '''  handle("playerStart", startPlayerServices);
   handle("startupPrefs", () => {''')
     code = replace_once(code,'    if (!fromUi(e) || uiReady) return;', '    if (!fromUi(e) || uiReady || profileDenied()) return;')
-    code = replace_once(code,'      if (!isLoginWindow) startEngine();', '      if (profileDenied()) return;\n      if (!isLoginWindow) startEngine();')
+    code = replace_once(code,'      if (!isLoginWindow) startEngine();', '      if (networkDenied()) return;\n      if (!isLoginWindow) startEngine();')
+    code = replace_once(code,'    if (pendingLink) {','    if (pendingLink && !networkDenied()) {')
+    code = replace_once(code,'function startEngine() {','function startEngine() {\n  if (networkDenied()) return;')
+    code = replace_once(code,'function updateDiscord() {','function updateDiscord() {\n  if (networkDenied()) return;')
+    code = replace_once(code,'    onAccountChange: () => {\n      send3("accountChange");',
+                        '    onAccountChange: () => {\n      send3("accountChange");\n      if (networkDenied()) return;')
+    code = replace_once(code,'  handle("localTracks", () => all());','  handle("localTracks", () => all());\n  handle("offlineLibrary", offlineLibrary);')
+    code = replace_once(code,'    void love(tr, on);','    if (!localOnly) void love(tr, on);')
+    code = replace_once(code,'    if (on) void love(tr, false);','    if (on && !localOnly) void love(tr, false);')
+    code = replace_once(code,'    if (!fromUi(e)) return;\n    try {\n      const queue = trackList(s?.queue).slice(0, 1e3);',
+                        '''    if (!fromUi(e) || profileDenied()) return;
+    try {
+      const queue = trackList(s?.queue).slice(0, 1e3);
+      if (localOnly && queue.some(item=>item.source!=="local")) return;''')
+    code = replace_once(code,'      const f = (0, import_node_path16.join)(import_electron15.app.getPath("userData"), "session.json");',
+                        '''      const f = (0, import_node_path16.join)(import_electron15.app.getPath("userData"), localOnly ? "session-local.json" : "session.json");''')
+    code = replace_once(code,'      const d = JSON.parse((0, import_node_fs14.readFileSync)((0, import_node_path16.join)(import_electron15.app.getPath("userData"), "session.json"), "utf8"));',
+                        '''      const base = import_electron15.app.getPath("userData");
+      const offline = import_node_path16.join(base, "session-local.json");
+      const f = localOnly && import_node_fs14.existsSync(offline) ? offline : import_node_path16.join(base, "session.json");
+      const d = JSON.parse(import_node_fs14.readFileSync(f, "utf8"));''')
+    code = replace_once(code,'      const queue = d.queue.map((t2) => t2.source === "local" ? track(t2.id) : t2).filter((t2) => !!t2);',
+                        '''      if (localOnly) return localSession(d);
+      const queue = d.queue.map((t2) => t2.source === "local" ? track(t2.id) : t2).filter((t2) => !!t2);''')
     for protocol, handler in (("kaban-local", "serve"), ("kaban-vk", "serve2")):
         old = f'protocol.handle("{protocol}", (req) => {handler}(req))'
-        code = replace_once(code, old, f'protocol.handle("{protocol}", (req) => profileDenied() ? new Response(null, {{status:403}}) : {handler}(req))')
+        deny = "profileDenied" if protocol == "kaban-local" else "networkDenied"
+        code = replace_once(code, old, f'protocol.handle("{protocol}", (req) => {deny}() ? new Response(null, {{status:403}}) : {handler}(req))')
     code = replace_once(code,'function toggleMini(show) {','''function toggleMini(show) {
   if (profileDenied() && show !== false) return showMain();''')
     code = replace_once(code,'function toggleTrayPanel(show) {','''function toggleTrayPanel(show) {
@@ -2391,6 +2430,7 @@ def patch_playlist_sources_renderer(code):
 def patch_connected_renderer(code):
     code = add_translations(code, json.loads((PAIRING_DIR / "pc" / "en.json").read_text(encoding="utf-8")))
     profiles = (PAIRING_DIR / "pc" / "profile_renderer.js").read_text(encoding="utf-8")
+    profiles += "\n" + (PAIRING_DIR / "pc" / "offline_renderer.js").read_text(encoding="utf-8")
     code = replace_once(code, "  async function viewHome() {", profiles + "\n  async function viewHome() {")
     code = replace_once(code, '      h("h1", {}, hello),', '      profileGreeting(hello),')
     code = replace_once(code, '    APP_VERSION = prefs?.version ?? "";',
@@ -2417,6 +2457,39 @@ def patch_connected_renderer(code):
                    '    document.addEventListener("keydown", (e) => {\n      if (e.target.closest("dialog.playlist-picker")) return;'):
         code = replace_once(code,anchor,anchor+'\n      if (myProfile.phase !== "ready") return;')
     code = patch_playlist_sources_renderer(code)
+    code = replace_once(code, '    if (v !== "search") cancelSearchView?.();', '''    if (myProfile.offline) {
+      offlineView();
+      if (v === "search") $("offlineSearch")?.focus();
+      return;
+    }
+    if (v !== "search") cancelSearchView?.();''')
+    code = replace_once(code, '    api.onAccountChange(source => {', '    api.onAccountChange(source => {\n      if (myProfile.offline || myProfile.phase !== "ready") return;')
+    code = replace_once(code, '      if (currentView === "settings" && localConnArgs && document.body.contains(localConnArgs[0])) void renderLocalConn(...localConnArgs);',
+                        '''      if (myProfile.phase !== "ready") return;
+      if (myProfile.offline) return void refreshOfflineLibrary();
+      if (currentView === "settings" && localConnArgs && document.body.contains(localConnArgs[0])) void renderLocalConn(...localConnArgs);''')
+    code = replace_once(code, '  function artistLink(t2) {', '  function artistLink(t2) {\n    if (myProfile.offline) return document.createTextNode(t2.artist||"");')
+    code = replace_once(code, '  function trackList(tracks, label, extra, playlistId) {',
+                        '  function trackList(tracks, label, extra, playlistId) {\n    if (myProfile.offline) return offlineRows(tracks,label);')
+    code = replace_once(code, '    const items = ctx?.nowPlaying ? [', '''    if (myProfile.offline) {
+      if (!diskItem(t2)) return;
+      return openMenu(e.clientX,e.clientY,[...queue, null, ...library.slice(0,2), null,
+        [t("Показать в папке"),()=>api.localReveal(t2.id).catch(err=>toast(errMsg(err),true))]],ctx?.nowPlaying);
+    }
+    const items = ctx?.nowPlaying ? [''')
+    code = replace_once(code, '    prefetchNext() {', '    prefetchNext() {\n      if (myProfile.offline) return;')
+    code = replace_once(code, '      if (i < 0 || i >= this.queue.length) return;',
+                        '      if (i < 0 || i >= this.queue.length || (myProfile.offline && !diskItem(this.queue[i]))) return;')
+    code = replace_once(code, '      if (!this.current) return;\n      this.userPaused = false;',
+                        '      if (!this.current || (myProfile.offline && !diskItem(this.current))) return;\n      this.userPaused = false;')
+    code = replace_once(code, '      if (this.radio && this.current) {', '      if (!myProfile.offline && this.radio && this.current) {')
+    code = replace_once(code, '        if (!alreadyScrobbled) void api.nowPlaying(t2);', '        if (!myProfile.offline && !alreadyScrobbled) void api.nowPlaying(t2);')
+    code = replace_once(code, '    player.pendingSeek = l.at;', '    if (myProfile.offline) return;\n    player.pendingSeek = l.at;')
+    code = replace_once(code, '    void api.sessionLoad().then((s) => s && !player.current && player.restore(s.queue, s.index, s.time));',
+                        '''    void api.sessionLoad().then(s=>{
+      if (s && !player.current && myProfile.phase==="ready" && (!myProfile.offline || s.queue.every(diskItem)))
+        player.restore(s.queue,s.index,s.time);
+    }).catch(()=>{});''')
     a = code.index("  function viewSearch() {")
     b = code.index("  var PICK_KEY", a)
     code = code[:a] + fragment("search_renderer.js") + code[b:]
@@ -2436,6 +2509,7 @@ def patch_connected_preload(code):
     code = replace_once(code, 'import_electron.ipcRenderer.on("accountChange", () => cb());',
                         'import_electron.ipcRenderer.on("accountChange", (_e, source) => cb(source));')
     return replace_once(code, '  search: inv("search"),', '''  search: inv("search"),
+  offlineLibrary: inv("offlineLibrary"),
   cancelSearch: inv("cancelSearch"),
   serverSearch: inv("serverSearch"),
   onSearchProgress: cb => { import_electron.ipcRenderer.on("searchProgress", (_event, data) => cb(data)); },''')

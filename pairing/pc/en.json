@@ -80,5 +80,16 @@
   "Например, Саша": "For example, Alex",
   "Не удалось запустить плеер": "Could not start the player",
   "Перезапустить окно": "Reload window",
-  "Нужная версия пока недоступна. Попробуй ещё раз.": "The required version is not available yet. Try again."
+  "Нужная версия пока недоступна. Попробуй ещё раз.": "The required version is not available yet. Try again.",
+  "Проверяем профиль на сервере. После первого подтверждения на этом ПК скачанное и локальные файлы доступны без интернета.": "Checking your profile. Once confirmed on this PC, downloads and local files are available without internet access.",
+  "Автономный режим": "Offline mode",
+  "В автономном режиме доступна только музыка на компьютере.": "Only music stored on your PC is available offline.",
+  "Пока нет связи с сервером. Музыка на компьютере доступна.": "Still offline. You can listen to music stored on this PC.",
+  "Проверить связь": "Reconnect",
+  "Когда сервер ответит, онлайн-разделы откроются автоматически.": "Online sections will return automatically when the server responds.",
+  "Поиск по файлам на ПК": "Search files on this PC",
+  "Совпадений в этом разделе нет.": "No matches in this section.",
+  "Здесь появятся треки, скачанные в KabanMusic.": "Tracks downloaded in KabanMusic will appear here.",
+  "Добавь папку с музыкой, чтобы слушать её без интернета.": "Add a folder with music to listen offline.",
+  "Связь восстановлена": "Back online"
 }

@@ -8,6 +8,7 @@ function playlistRequest(source) {
   return Promise.race([source==="mine"?api.myPlaylists():api.playlistSource(source),wait]).finally(()=>clearTimeout(timer));
 }
 function refreshPlaylistSource(source,force=false) {
+  if (myProfile.offline || myProfile.phase!=="ready") return;
   const slot=sidebarSources[source];
   if (slot.loading && !force) return slot.loading;
   const ticket=++slot.serial;
@@ -42,7 +43,7 @@ function refreshPlaylistSource(source,force=false) {
   return slot.loading;
 }
 function loadSidebarPlaylists(only) {
-  if (myProfile.phase!=="ready") return;
+  if (myProfile.phase!=="ready" || myProfile.offline) return;
   if (only) return refreshPlaylistSource(only,true);
   const mine=refreshPlaylistSource("mine",true);
   void refreshPlaylistSource("yt");

@@ -139,7 +139,7 @@ function showProfileRestriction(p) {
     update && h("p",{},t("Установлена версия {0}. Для работы нужна версия {1} или новее.",APP_VERSION,p.minimum)),
     blocked && h("p",{},t("Администратор ограничил доступ к KabanMusic для этого профиля или аккаунта. Свяжись с ним и назови ID профиля.")),
     blocked && h("p",{class:"profile-id"},p.id),
-    !blocked && !update && h("p",{},t("Для запуска нужна связь с сервером KabanMusic.")),
+    !blocked && !update && h("p",{},t("Проверяем профиль на сервере. После первого подтверждения на этом ПК скачанное и локальные файлы доступны без интернета.")),
     status,h("div",{class:"actions"},update&&install,retry,quit),
     !blocked && h("button",{class:"link",onclick:()=>void api.profileReleases()},t("Открыть страницу загрузки")),
     blocked && p.shared && profileEraseButton());
@@ -147,16 +147,25 @@ function showProfileRestriction(p) {
 function syncProfile(p) {
   const wasOpen=myProfile.phase==="ready";
   const wasBlocked=myProfile.phase==="blocked";
+  const wasOffline=!!myProfile.offline;
   myProfile=p;
   const greeting=$("kabanGreeting");
   if (greeting) greeting.textContent=homeHello+(p.label?", "+p.label:"");
   if (p.phase==="ready") {
+    document.body.toggleAttribute("data-offline",!!p.offline);
     $("profileGate").replaceChildren();
     delete document.body.dataset.profileLock;
     if (onProfileReady) {
       const resolve=onProfileReady;
       onProfileReady=null;
       resolve();
+    } else if (p.offline) {
+      offlineView();
+    } else if (wasOffline || $("offlineMain")) {
+      leaveOffline();
+      void loadSidebarPlaylists();
+      void go("home",false);
+      toast(t("Связь восстановлена"));
     } else if (!wasOpen) {
       void loadSidebarPlaylists();
       if (currentView==="settings") void go(currentView,false);
@@ -187,6 +196,9 @@ function initProfile() {
   return new Promise(resolve=>{
     onProfileReady=resolve;
     api.onProfileChanged(syncProfile);
+    const recheck=()=>{if (myProfile.shared || myProfile.blocked || myProfile.phase==="update") void checkAccess();};
+    window.addEventListener("online",recheck);
+    window.addEventListener("offline",recheck);
     api.onUpdateProgress(({stage,pct})=>{
       const status=$("profileVersion")?.querySelector("#profileStatus");
       if (status) status.textContent=stage==="download"?t("Скачиваю обновление… {0}%",Math.round(pct)):
@@ -194,7 +206,7 @@ function initProfile() {
     });
     $("profileGate").addEventListener("keydown",e=>e.stopPropagation());
     api.onPhoneUpdates(({count})=>{
-      if (myProfile.phase!=="ready") return;
+      if (myProfile.phase!=="ready" || myProfile.offline) return;
       void refreshLikes();
       void loadSidebarPlaylists();
       if (currentView==="liked" || currentView?.myPlaylist || currentView==="library") go(currentView,false);
